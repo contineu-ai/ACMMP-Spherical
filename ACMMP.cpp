@@ -648,6 +648,28 @@ static int readCostAuto(const std::string& base_path, cv::Mat_<float>& cost) {
     return readDepthDmb(base_path, cost);
 }
 
+static cv::Mat ResizeBinaryMask(const cv::Mat& mask, const cv::Size& target_size)
+{
+    if (mask.empty() || mask.size() == target_size) {
+        return mask;
+    }
+    cv::Mat scaled;
+    if (target_size.width < mask.cols || target_size.height < mask.rows) {
+        cv::resize(mask, scaled, target_size, 0, 0, cv::INTER_AREA);
+        cv::Mat binary(target_size, CV_32FC1);
+        for (int y = 0; y < target_size.height; ++y) {
+            const float* src_row = scaled.ptr<float>(y);
+            float* dst_row = binary.ptr<float>(y);
+            for (int x = 0; x < target_size.width; ++x) {
+                dst_row[x] = (src_row[x] > 0.25f) ? 1.0f : 0.0f;
+            }
+        }
+        return binary;
+    }
+    cv::resize(mask, scaled, target_size, 0, 0, cv::INTER_NEAREST);
+    return scaled.clone();
+}
+
 void ACMMP::InputInitialization(const std::string &dense_folder, const std::vector<Problem> &problems, const int idx)
 {
     images.clear();
@@ -671,7 +693,7 @@ void ACMMP::InputInitialization(const std::string &dense_folder, const std::vect
     image_uint.convertTo(image_float, CV_32FC1);
     images.push_back(image_float);
     
-    // Load reference mask if available
+    // Load reference mask if available (>0.5 = masked/skip, <=0.5 = valid/keep)
     if (mask_folder_exists) {
         std::stringstream mask_path;
         mask_path << mask_folder << "/" << std::setw(8) << std::setfill('0') << problem.ref_image_id << ".png";
@@ -682,9 +704,7 @@ void ACMMP::InputInitialization(const std::string &dense_folder, const std::vect
             masks.push_back(mask_float);
             has_masks_ = true;
         } else {
-            // Create all-ones mask if file not found
-            cv::Mat mask_float = cv::Mat::ones(image_float.rows, image_float.cols, CV_32FC1);
-            masks.push_back(mask_float);
+            masks.push_back(cv::Mat());
         }
     }
     
@@ -705,7 +725,7 @@ void ACMMP::InputInitialization(const std::string &dense_folder, const std::vect
         image_uint.convertTo(image_float, CV_32FC1);
         images.push_back(image_float);
         
-        // Load source mask if available
+        // Load source mask if available (>0.5 = masked/skip, <=0.5 = valid/keep)
         if (mask_folder_exists) {
             std::stringstream mask_path;
             mask_path << mask_folder << "/" << std::setw(8) << std::setfill('0') << problem.src_image_ids[i] << ".png";
@@ -714,9 +734,9 @@ void ACMMP::InputInitialization(const std::string &dense_folder, const std::vect
                 cv::Mat mask_float;
                 mask_img.convertTo(mask_float, CV_32FC1, 1.0 / 255.0);
                 masks.push_back(mask_float);
+                has_masks_ = true;
             } else {
-                cv::Mat mask_float = cv::Mat::ones(image_float.rows, image_float.cols, CV_32FC1);
-                masks.push_back(mask_float);
+                masks.push_back(cv::Mat());
             }
         }
         
@@ -726,6 +746,17 @@ void ACMMP::InputInitialization(const std::string &dense_folder, const std::vect
         camera.height = image_float.rows;
         camera.width = image_float.cols;
         cameras.push_back(camera);
+    }
+
+    if (!has_masks_) {
+        masks.clear();
+    } else {
+        // Fill any missing per-view masks with all-zeros (all pixels valid)
+        for (size_t i = 0; i < images.size(); ++i) {
+            if (masks[i].empty()) {
+                masks[i] = cv::Mat::zeros(images[i].rows, images[i].cols, CV_32FC1);
+            }
+        }
     }
 
 
@@ -744,6 +775,10 @@ void ACMMP::InputInitialization(const std::string &dense_folder, const std::vect
         }
 
         if (images[i].cols <= max_image_size && images[i].rows <= max_image_size) {
+            if (has_masks_ && i < masks.size() && !masks[i].empty() &&
+                (masks[i].cols != images[i].cols || masks[i].rows != images[i].rows)) {
+                masks[i] = ResizeBinaryMask(masks[i], images[i].size());
+            }
             continue;
         }
 
@@ -761,11 +796,9 @@ void ACMMP::InputInitialization(const std::string &dense_folder, const std::vect
         cv::resize(images[i], scaled_image_float, cv::Size(new_cols,new_rows), 0, 0, cv::INTER_LINEAR);
         images[i] = scaled_image_float.clone();
 
-        // Scale mask if present (use INTER_NEAREST to preserve binary values)
-        if (has_masks_ && i < masks.size()) {
-            cv::Mat scaled_mask;
-            cv::resize(masks[i], scaled_mask, cv::Size(new_cols, new_rows), 0, 0, cv::INTER_NEAREST);
-            masks[i] = scaled_mask.clone();
+        // Scale mask if present to match downscaled image dimensions
+        if (has_masks_ && i < masks.size() && !masks[i].empty()) {
+            masks[i] = ResizeBinaryMask(masks[i], cv::Size(new_cols, new_rows));
         }
 
         if (cameras[i].model == SPHERE) {
@@ -841,6 +874,8 @@ void ACMMP::InputInitialization(const std::string &dense_folder, const std::vect
     if (ref_entry->has_mask) {
         masks.push_back(ref_entry->mask_float.clone());
         has_masks_ = true;
+    } else {
+        masks.push_back(cv::Mat());
     }
 
     // Load source images from cache
@@ -850,11 +885,22 @@ void ACMMP::InputInitialization(const std::string &dense_folder, const std::vect
         images.push_back(src_entry->image_float.clone());
         if (src_entry->has_mask) {
             masks.push_back(src_entry->mask_float.clone());
-        } else if (has_masks_) {
-            cv::Mat mask_float = cv::Mat::ones(src_entry->image_float.rows, src_entry->image_float.cols, CV_32FC1);
-            masks.push_back(mask_float);
+            has_masks_ = true;
+        } else {
+            masks.push_back(cv::Mat());
         }
         cameras.push_back(src_entry->camera);
+    }
+
+    if (!has_masks_) {
+        masks.clear();
+    } else {
+        // Fill any missing per-view masks with all-zeros (all pixels valid)
+        for (size_t i = 0; i < images.size(); ++i) {
+            if (masks[i].empty()) {
+                masks[i] = cv::Mat::zeros(images[i].rows, images[i].cols, CV_32FC1);
+            }
+        }
     }
 
     // Scale cameras and images (same logic as original)
@@ -867,6 +913,10 @@ void ACMMP::InputInitialization(const std::string &dense_folder, const std::vect
         }
 
         if (images[i].cols <= max_image_size && images[i].rows <= max_image_size) {
+            if (has_masks_ && i < masks.size() && !masks[i].empty() &&
+                (masks[i].cols != images[i].cols || masks[i].rows != images[i].rows)) {
+                masks[i] = ResizeBinaryMask(masks[i], images[i].size());
+            }
             continue;
         }
 
@@ -884,10 +934,8 @@ void ACMMP::InputInitialization(const std::string &dense_folder, const std::vect
         cv::resize(images[i], scaled_image_float, cv::Size(new_cols, new_rows), 0, 0, cv::INTER_LINEAR);
         images[i] = scaled_image_float.clone();
 
-        if (has_masks_ && i < masks.size()) {
-            cv::Mat scaled_mask;
-            cv::resize(masks[i], scaled_mask, cv::Size(new_cols, new_rows), 0, 0, cv::INTER_NEAREST);
-            masks[i] = scaled_mask.clone();
+        if (has_masks_ && i < masks.size() && !masks[i].empty()) {
+            masks[i] = ResizeBinaryMask(masks[i], cv::Size(new_cols, new_rows));
         }
 
         if (cameras[i].model == SPHERE) {
@@ -952,10 +1000,44 @@ void ACMMP::CudaSpaceInitialization(const std::string &dense_folder, const Probl
         int rows = images[i].rows;
         int cols = images[i].cols;
 
+        // Encode reference & source view masks into a local FP32 buffer (without mutating images[i]):
+        //   valid pixels -> clamped to [0.0f, 255.0f]
+        //   masked pixels (masks[i] > 0.5f) -> -4096.0f (exact in FP16 so tex2D<float>() < 0.0f
+        //   signals masked/invalid pixels even under bilinear texture filtering).
+        cv::Mat masked_img(rows, cols, CV_32FC1);
+        const bool apply_mask = (has_masks_ && i < static_cast<int>(masks.size()) && !masks[i].empty());
+        cv::Mat view_mask;
+        if (apply_mask) {
+            view_mask = (masks[i].rows == rows && masks[i].cols == cols)
+                            ? masks[i]
+                            : ResizeBinaryMask(masks[i], cv::Size(cols, rows));
+        }
+
+        for (int y = 0; y < rows; ++y) {
+            const float* src_row = images[i].ptr<float>(y);
+            float* dst_row = masked_img.ptr<float>(y);
+            if (apply_mask) {
+                const float* mask_row = view_mask.ptr<float>(y);
+                for (int x = 0; x < cols; ++x) {
+                    if (mask_row[x] > 0.5f) {
+                        dst_row[x] = -4096.0f;
+                    } else {
+                        const float v = src_row[x];
+                        dst_row[x] = (v >= 0.0f) ? ((v <= 255.0f) ? v : 255.0f) : 0.0f;
+                    }
+                }
+            } else {
+                for (int x = 0; x < cols; ++x) {
+                    const float v = src_row[x];
+                    dst_row[x] = (v >= 0.0f) ? ((v <= 255.0f) ? v : 255.0f) : 0.0f;
+                }
+            }
+        }
+
         // Convert image to FP16 for 2x texture cache utilization.
         // tex2D<float>() auto-converts FP16 to FP32 on read — zero kernel changes needed.
         cv::Mat half_img;
-        images[i].convertTo(half_img, CV_16FC1);
+        masked_img.convertTo(half_img, CV_16FC1);
         CUDA_CHECK(cudaMemcpy2DToArrayAsync(res->cuArray[i], 0, 0, half_img.ptr<uint16_t>(), half_img.step[0], cols * sizeof(uint16_t), rows, cudaMemcpyHostToDevice, s));
 
         // Skip texture creation if already created in allocate() (batch path)
@@ -988,12 +1070,19 @@ void ACMMP::CudaSpaceInitialization(const std::string &dense_folder, const Probl
     CUDA_CHECK(cudaMemcpyAsync(res->cameras_cuda, &cameras[0], sizeof(Camera) * num_images, cudaMemcpyHostToDevice, s));
 
     // Item 4: Upload reference mask to GPU
-    if (has_masks_ && !masks.empty() && res->ref_mask_cuda) {
+    if (has_masks_ && !masks.empty() && !masks[0].empty() && res->ref_mask_cuda) {
         const int w = cameras[0].width, h = cameras[0].height;
+        cv::Mat ref_mask = (masks[0].rows == h && masks[0].cols == w)
+                               ? masks[0]
+                               : ResizeBinaryMask(masks[0], cv::Size(w, h));
         std::vector<uint8_t> mask_u8(w * h);
-        for (int y = 0; y < h; y++)
-            for (int x = 0; x < w; x++)
-                mask_u8[y * w + x] = (masks[0].at<float>(y, x) > 0.5f) ? 1 : 0;
+        for (int y = 0; y < h; y++) {
+            const float* mask_row = ref_mask.ptr<float>(y);
+            uint8_t* dst_row = &mask_u8[y * w];
+            for (int x = 0; x < w; x++) {
+                dst_row[x] = (mask_row[x] > 0.5f) ? 1 : 0;
+            }
+        }
         CUDA_CHECK(cudaMemcpyAsync(res->ref_mask_cuda, mask_u8.data(),
             w * h, cudaMemcpyHostToDevice, s));
         params.has_mask = true;
@@ -1183,11 +1272,11 @@ cv::Mat ACMMP::GetReferenceImage()
 
 cv::Mat ACMMP::GetReferenceMask()
 {
-    if (has_masks_ && !masks.empty()) {
+    if (has_masks_ && !masks.empty() && !masks[0].empty()) {
         return masks[0];
     }
-    // Return all-ones mask if no masks available
-    return cv::Mat::ones(cameras[0].height, cameras[0].width, CV_32FC1);
+    // Return all-zeros mask (all pixels valid) if no masks available
+    return cv::Mat::zeros(cameras[0].height, cameras[0].width, CV_32FC1);
 }
 
 float4 ACMMP::GetPlaneHypothesis(const int index)
@@ -1290,17 +1379,24 @@ float4 ACMMP::GetPriorPlaneParams(const Triangle triangle, const cv::Mat_<float>
     if (nn > 1e-12f) { n.x/=nn; n.y/=nn; n.z/=nn; n4.w/=nn; }
     n4.x = n.x; n4.y = n.y; n4.z = n.z;
 
-    // Ensure positive depth along the triangle centroid ray
+    // Ensure plane normal faces the camera (n · dir < 0) along the triangle centroid ray
     const int cx = (triangle.pt1.x + triangle.pt2.x + triangle.pt3.x) / 3;
     const int cy = (triangle.pt1.y + triangle.pt2.y + triangle.pt3.y) / 3;
 
-    float lon = (float(cx) - cameras[0].params[1]) / float(cameras[0].width)  * 2.0f * M_PI;
-    float lat = -(float(cy) - cameras[0].params[2]) / float(cameras[0].height) * M_PI;
-    float3 dir = make_float3(std::cos(lat)*std::sin(lon),
-                            -std::sin(lat),
-                            std::cos(lat)*std::cos(lon));
+    float3 dir;
+    if (cameras[0].model == SPHERE) {
+        float lon = (float(cx) - cameras[0].params[1]) / float(cameras[0].width)  * 2.0f * M_PI;
+        float lat = -(float(cy) - cameras[0].params[2]) / float(cameras[0].height) * M_PI;
+        dir = make_float3(std::cos(lat)*std::sin(lon),
+                          -std::sin(lat),
+                          std::cos(lat)*std::cos(lon));
+    } else {
+        dir = make_float3((float(cx) - cameras[0].K[2]) / cameras[0].K[0],
+                          (float(cy) - cameras[0].K[5]) / cameras[0].K[4],
+                          1.0f);
+    }
     const float denom = n4.x*dir.x + n4.y*dir.y + n4.z*dir.z;
-    if (-n4.w / denom < 0.0f) { n4.x = -n4.x; n4.y = -n4.y; n4.z = -n4.z; n4.w = -n4.w; }
+    if (denom > 0.0f) { n4.x = -n4.x; n4.y = -n4.y; n4.z = -n4.z; n4.w = -n4.w; }
 
     return n4;}
 
@@ -1392,6 +1488,12 @@ void RunJBU(const cv::Mat_<float>  &scaled_image_float, const cv::Mat_<float> &s
 
     if (Imagescale == 1) {
         std::cout << "Image.rows = Depthmap.rows" << std::endl;
+        std::stringstream result_path;
+        result_path << dense_folder << "/ACMMP" << "/2333_" << std::setw(8) << std::setfill('0') << problem.ref_image_id;
+        std::string result_folder = result_path.str();
+        mkdir(result_folder.c_str(), 0777);
+        std::string depth_path = result_folder + "/depths.cdmb";
+        CompressedDMB::writeDepthCompressed(depth_path, src_depthmap);
         return;
     }
 

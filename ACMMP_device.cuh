@@ -4,6 +4,7 @@
 #include "SphericalLUT_MultiRes.h"
 #include "ACMMP.h"
 #include <math_constants.h>
+#include <cstdint>
 
 // Access to constant memory LUTs
 extern __constant__ SphericalLUT* d_lut_array_const[10];
@@ -330,28 +331,11 @@ __device__ __forceinline__ void ProjectonCamera_MultiRes(const float3 PointX, co
 
 __device__ __forceinline__ float GetAdaptiveReprojectionThreshold(
     const Camera& cam, int x, int y, float base_threshold = 2.0f) {
-    
-    float spherical_factor = (cam.model == SPHERE) ? 1.0f : 0.0f;
-    
-    if (spherical_factor > 0.0f) {
-        const float inv_height = __fdividef(1.0f, static_cast<float>(cam.height));
-        const float lat = -((static_cast<float>(y) - cam.params[2]) * inv_height) * CUDART_PI_F;
-        
-        const float cos_lat = fmaxf(cosf(lat), 0.1f);
-        const float lat_factor = __fdividef(1.0f, cos_lat);
-        
-        const float dx = static_cast<float>(x) - cam.params[1];
-        const float dy = static_cast<float>(y) - cam.params[2];
-        const float dist_from_center = __fsqrt_rn(fmaf(dx, dx, dy * dy));
-        
-        const float max_dist = __fsqrt_rn(fmaf(cam.params[1], cam.params[1], 
-                                               cam.params[2] * cam.params[2]));
-        const float inv_max_dist = __fdividef(1.0f, max_dist);
-        const float radial_factor = fmaf(0.5f, __fmul_rn(dist_from_center, inv_max_dist), 1.0f);
-        
-        return __fmul_rn(base_threshold, __fmul_rn(lat_factor, radial_factor));
-    }
-    
+    // Isotropic base threshold: horizontal equirectangular error is scaled by
+    // cos(lat) at the comparison sites, so no 1/cos(lat) or pinhole radial boost.
+    (void)cam;
+    (void)x;
+    (void)y;
     return base_threshold;
 }
 
@@ -503,6 +487,20 @@ struct TangentPatch {
     float3 world_pt[MAX_SAMPLES];
     float bw[MAX_SAMPLES];
     int n;
+};
+
+// 1d-bis. Plane-independent reference tangent patch precomputed ONCE per pixel
+// for SPHERE cameras and reused across all propagated, current, and refinement hypotheses.
+struct RefTangentPatch {
+    static constexpr int MAX_SAMPLES = 25;
+    float3 dirs[MAX_SAMPLES];    // Unit rays in reference camera frame (index 0 = center ray)
+    float ref_vals[MAX_SAMPLES]; // Non-masked reference intensities (>= 0.0f)
+    float weights[MAX_SAMPLES];  // Bilateral spatial + range weights
+    float center_ref;            // Center pixel intensity (< 0.0f means masked)
+    int num_valid;               // Number of valid non-masked reference samples
+    uint32_t census_pos;         // Bit k set if ref_vals[k] > center_ref + 3.0f
+    uint32_t census_neg;         // Bit k set if ref_vals[k] < center_ref - 3.0f
+    bool valid;                  // num_valid >= 10 && center_ref >= 0.0f
 };
 
 // 1e. Precomputed bilateral patch struct for pinhole NCC (source-independent data)

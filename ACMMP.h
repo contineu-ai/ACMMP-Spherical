@@ -40,7 +40,7 @@ struct RNGState {
 
 struct PatchMatchParams {
     int max_iterations = 4;
-    int patch_size = 5;
+    int patch_size = 9;
     int num_images = 5;
     int max_image_size=3200;
     int radius_increment = 2;

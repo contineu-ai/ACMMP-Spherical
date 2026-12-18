@@ -123,9 +123,23 @@ __device__ void NormalizeVec3 (float4 *vec)
 
 __device__ void TransformPDFToCDF(float* probs, const int num_probs)
 {
+    if (num_probs <= 0) {
+        return;
+    }
     float prob_sum = 0.0f;
     for (int i = 0; i < num_probs; ++i) {
-        prob_sum += probs[i];
+        if (isfinite(probs[i]) && probs[i] > 0.0f) {
+            prob_sum += probs[i];
+        } else {
+            probs[i] = 0.0f;
+        }
+    }
+    if (!(prob_sum > 1e-8f) || !isfinite(prob_sum)) {
+        const float inv_n = 1.0f / static_cast<float>(num_probs);
+        for (int i = 0; i < num_probs; ++i) {
+            probs[i] = static_cast<float>(i + 1) * inv_n;
+        }
+        return;
     }
     const float inv_prob_sum = 1.0f / prob_sum;
 
@@ -135,6 +149,7 @@ __device__ void TransformPDFToCDF(float* probs, const int num_probs)
         cum_prob += prob;
         probs[i] = cum_prob;
     }
+    probs[num_probs - 1] = 1.0f;
 }
 
 
@@ -399,6 +414,7 @@ __device__ float ComputeNCC_Bilateral(
         if (src_camera.model != SPHERE && (src_pt.x < 0.0f || src_pt.x >= src_camera.width)) continue;
 
         const float src_pix = tex2D<float>(src_image, src_pt.x + 0.5f, src_pt.y + 0.5f);
+        if (src_pix < 0.0f || !isfinite(src_pix)) continue;
         const float rv = patch.ref_pix[k];
         const float w = patch.bw[k];
 
@@ -550,8 +566,331 @@ __device__ float ComputeNCC_Tangent(
 }
 
 // ============================================================================
+// PLANE-INDEPENDENT REFERENCE TANGENT PATCH + SPHERE_LEVELED FAST PATH +
+// MASK-ENFORCED STABLE ZNCC & 20% TERNARY CENSUS HYBRID
+// ============================================================================
 
-__device__ float ComputeMultiViewInitialCostandSelectedViews(const cudaTextureObject_t *images, const Camera *cameras, const int2 p, const float4 plane_hypothesis, unsigned int *selected_views, const PatchMatchParams params)
+// Precompute plane-independent reference tangent patch ONCE per pixel for SPHERE cameras.
+// Index 0 always stores the center ray (i=0, j=0) so per-source evaluation gets src_center first.
+__device__ void PrecomputeRefTangentPatch(
+    const cudaTextureObject_t ref_image, const Camera& ref_cam,
+    const int2 p, const PatchMatchParams& params,
+    RefTangentPatch& patch)
+{
+    const float center_pix = tex2D<float>(ref_image, p.x + 0.5f, p.y + 0.5f);
+    patch.center_ref = center_pix;
+    patch.num_valid = 0;
+    patch.census_pos = 0u;
+    patch.census_neg = 0u;
+    patch.valid = false;
+
+    // Reference mask enforcement: masked pixels are encoded as -4096.0f in images[i]
+    if (center_pix < 0.0f || !isfinite(center_pix)) {
+        return;
+    }
+
+    float3 cd;
+    PixelToDir(ref_cam, p, &cd);
+    float3 right, up;
+    ComputeTangentBasis(cd, right, up);
+
+    const float w_img = static_cast<float>(ref_cam.width);
+    const float h_img = static_cast<float>(ref_cam.height);
+    const float inv_w_img = __fdividef(1.0f, w_img);
+    const float delta = 2.0f * CUDART_PI_F * inv_w_img;
+    const int radius = params.patch_size / 2;
+    const float inv_ss = 1.0f / (2.0f * params.sigma_spatial * params.sigma_spatial);
+    const float inv_cs = 1.0f / (2.0f * params.sigma_color * params.sigma_color);
+    const float inv_2pi = __fdividef(1.0f, 2.0f * CUDART_PI_F);
+    const float inv_pi = __fdividef(1.0f, CUDART_PI_F);
+    const float cx = ref_cam.params[1];
+    const float cy = ref_cam.params[2];
+
+    // Index 0 = center ray (i=0, j=0)
+    patch.dirs[0] = cd;
+    patch.ref_vals[0] = center_pix;
+    patch.weights[0] = 1.0f;
+    int n_valid = 1;
+    uint32_t c_pos = 0u;
+    uint32_t c_neg = 0u;
+
+    #pragma unroll 1
+    for (int i = -radius; i <= radius; i += params.radius_increment) {
+        const float fi_delta = static_cast<float>(i) * delta;
+        const float i_sq = static_cast<float>(i * i);
+        #pragma unroll 1
+        for (int j = -radius; j <= radius; j += params.radius_increment) {
+            if (i == 0 && j == 0) continue;
+            if (n_valid >= RefTangentPatch::MAX_SAMPLES) break;
+
+            const float fj_delta = static_cast<float>(j) * delta;
+            float3 sd = make_float3(
+                fmaf(fi_delta, right.x, fmaf(fj_delta, up.x, cd.x)),
+                fmaf(fi_delta, right.y, fmaf(fj_delta, up.y, cd.y)),
+                fmaf(fi_delta, right.z, fmaf(fj_delta, up.z, cd.z)));
+            const float inv_len = rsqrtf(fmaf(sd.x, sd.x, fmaf(sd.y, sd.y, sd.z * sd.z)));
+            sd.x *= inv_len;
+            sd.y *= inv_len;
+            sd.z *= inv_len;
+
+            // Equirectangular projection matching ProjectonCamera_MultiRes / DirectionToPixelSpherical
+            const float clamped_y = fmaxf(-1.0f, fminf(1.0f, sd.y));
+            const float lat = -asinf(clamped_y);
+            const float lon = atan2f(sd.x, sd.z);
+            float u = fmaf(lon * inv_2pi, w_img, cx);
+            float v = fmaf(-lat * inv_pi, h_img, cy);
+            u -= w_img * floorf(u * inv_w_img);
+            if (v < 0.0f || v >= h_img) continue;
+
+            const float ref_val = tex2D<float>(ref_image, u + 0.5f, v + 0.5f);
+            if (ref_val < 0.0f || !isfinite(ref_val)) continue;
+
+            const float sp_sq = i_sq + static_cast<float>(j * j);
+            const float c_dist = fabsf(ref_val - center_pix);
+            const float w = expf(-sp_sq * inv_ss - c_dist * inv_cs);
+
+            patch.dirs[n_valid] = sd;
+            patch.ref_vals[n_valid] = ref_val;
+            patch.weights[n_valid] = w;
+
+            if (ref_val > center_pix + 3.0f) {
+                c_pos |= (1u << n_valid);
+            } else if (ref_val < center_pix - 3.0f) {
+                c_neg |= (1u << n_valid);
+            }
+            n_valid++;
+        }
+        if (n_valid >= RefTangentPatch::MAX_SAMPLES) break;
+    }
+
+    patch.num_valid = n_valid;
+    patch.census_pos = c_pos;
+    patch.census_neg = c_neg;
+    patch.valid = (n_valid >= 10);
+}
+
+// Per-hypothesis, per-source NCC + 20% Ternary Census hybrid using precomputed RefTangentPatch.
+// When SameRot == true (leveled cameras sharing identical R), uses translation-only X_s = X_r + t_sr.
+template<bool SameRot>
+__device__ __forceinline__ float ComputeNCC_RefTangent_Core(
+    const RefTangentPatch& patch,
+    const float4& plane,
+    const cudaTextureObject_t src_image,
+    const Camera& src_cam,
+    const float3& t_sr,
+    const float* __restrict__ R_sr,
+    const PatchMatchParams& params)
+{
+    const float cost_max = 2.0f;
+    if (!patch.valid || !isfinite(plane.w)) {
+        return cost_max;
+    }
+
+    const float src_w = static_cast<float>(src_cam.width);
+    const float src_h = static_cast<float>(src_cam.height);
+    const float src_inv_w = __fdividef(1.0f, src_w);
+    const float src_cx = src_cam.params[1];
+    const float src_cy = src_cam.params[2];
+    const float inv_2pi = __fdividef(1.0f, 2.0f * CUDART_PI_F);
+    const float inv_pi = __fdividef(1.0f, CUDART_PI_F);
+    const bool src_is_sphere = (src_cam.model == SPHERE);
+    const float pole_rows = src_is_sphere ? (src_h * (5.0f / 180.0f)) : 0.0f;
+    const float max_t = fmaxf(50.0f, params.depth_max * 1.5f);
+
+    float sum_w = 0.0f, sum_w2 = 0.0f;
+    float sum_r = 0.0f, sum_rr = 0.0f;
+    float sum_s = 0.0f, sum_ss = 0.0f, sum_rs = 0.0f;
+    float src_center = 0.0f;
+    float src_offset = 0.0f;
+    bool has_src_center = false;
+    bool has_first_src = false;
+    int valid_cnt = 0;
+    int census_cnt = 0;
+    int census_mismatch = 0;
+
+    const float center_ref = patch.center_ref;
+    const uint32_t c_pos = patch.census_pos;
+    const uint32_t c_neg = patch.census_neg;
+    const int num_valid = patch.num_valid;
+
+    #pragma unroll 1
+    for (int k = 0; k < num_valid; ++k) {
+        const float3 d_k = patch.dirs[k];
+        const float denom = fmaf(plane.x, d_k.x, fmaf(plane.y, d_k.y, plane.z * d_k.z));
+        if (!(denom < -1e-4f)) continue;
+
+        const float t = __fdividef(-plane.w, denom);
+        if (!(t > 0.05f && t <= max_t)) continue;
+
+        const float3 X_r = make_float3(t * d_k.x, t * d_k.y, t * d_k.z);
+        float3 X_s;
+        if (SameRot) {
+            X_s = make_float3(X_r.x + t_sr.x, X_r.y + t_sr.y, X_r.z + t_sr.z);
+        } else {
+            X_s = make_float3(
+                fmaf(R_sr[0], X_r.x, fmaf(R_sr[1], X_r.y, fmaf(R_sr[2], X_r.z, t_sr.x))),
+                fmaf(R_sr[3], X_r.x, fmaf(R_sr[4], X_r.y, fmaf(R_sr[5], X_r.z, t_sr.y))),
+                fmaf(R_sr[6], X_r.x, fmaf(R_sr[7], X_r.y, fmaf(R_sr[8], X_r.z, t_sr.z))));
+        }
+
+        float u, v;
+        if (src_is_sphere) {
+            const float len2 = fmaf(X_s.x, X_s.x, fmaf(X_s.y, X_s.y, X_s.z * X_s.z));
+            if (len2 < 1e-12f) continue;
+            const float inv_len = rsqrtf(len2);
+            const float clamped_y = fmaxf(-1.0f, fminf(1.0f, X_s.y * inv_len));
+            const float lat = -asinf(clamped_y);
+            const float lon = atan2f(X_s.x, X_s.z);
+            u = fmaf(lon * inv_2pi, src_w, src_cx);
+            v = fmaf(-lat * inv_pi, src_h, src_cy);
+            u -= src_w * floorf(u * src_inv_w);
+            if (v < pole_rows || v >= src_h - pole_rows) continue;
+        } else {
+            if (X_s.z <= 1e-4f) continue;
+            const float inv_z = __fdividef(1.0f, X_s.z);
+            u = fmaf(src_cam.K[0] * X_s.x, inv_z, src_cam.K[2]);
+            v = fmaf(src_cam.K[4] * X_s.y, inv_z, src_cam.K[5]);
+            if (u < 0.0f || u >= src_w || v < 0.0f || v >= src_h) continue;
+        }
+
+        const float src_val = tex2D<float>(src_image, u + 0.5f, v + 0.5f);
+        // Source mask enforcement: masked pixels are encoded as -4096.0f
+        if (src_val < 0.0f || !isfinite(src_val)) continue;
+
+        if (k == 0) {
+            src_center = src_val;
+            has_src_center = true;
+        }
+        if (!has_first_src) {
+            src_offset = src_val;
+            has_first_src = true;
+        }
+
+        // Center-subtracted weighted moments eliminate FP32 catastrophic cancellation
+        const float dr = patch.ref_vals[k] - center_ref;
+        const float ds = src_val - src_offset;
+        const float w = patch.weights[k];
+        const float w_dr = w * dr;
+        const float w_ds = w * ds;
+
+        sum_w += w;
+        sum_w2 = fmaf(w, w, sum_w2);
+        sum_r += w_dr;
+        sum_rr = fmaf(w_dr, dr, sum_rr);
+        sum_s += w_ds;
+        sum_ss = fmaf(w_ds, ds, sum_ss);
+        sum_rs = fmaf(w_dr, ds, sum_rs);
+        valid_cnt++;
+
+        if (k > 0 && has_src_center) {
+            const int r_sign = ((c_pos >> k) & 1u) ? 1
+                             : (((c_neg >> k) & 1u) ? -1 : 0);
+            const int s_sign = (src_val > src_center + 3.0f) ? 1
+                             : ((src_val < src_center - 3.0f) ? -1 : 0);
+            if (r_sign != s_sign) {
+                census_mismatch++;
+            }
+            census_cnt++;
+        }
+    }
+
+    if (valid_cnt < 10 || sum_w < 1e-6f) {
+        return cost_max;
+    }
+    const float n_eff = __fdividef(sum_w * sum_w, fmaxf(sum_w2, 1e-8f));
+    if (n_eff < 6.0f) {
+        return cost_max;
+    }
+
+    const float inv_w = __fdividef(1.0f, sum_w);
+    const float mr = sum_r * inv_w;
+    const float ms = sum_s * inv_w;
+    const float vr = sum_rr * inv_w - mr * mr;
+    const float vs = sum_ss * inv_w - ms * ms;
+    const float kMinVar = 2.0f;
+    if (!(vr >= kMinVar && vs >= kMinVar)) {
+        return cost_max;
+    }
+
+    const float cov = sum_rs * inv_w - mr * ms;
+    const float zncc_cost = fminf(fmaxf(1.0f - cov * rsqrtf(vr * vs), 0.0f), cost_max);
+
+    // 20% Ternary Census hybrid (only on textured patches where vr >= 9.0 and >= 8 Census samples)
+    if (vr >= 9.0f && census_cnt >= 8) {
+        const float census_cost = 2.0f * __fdividef(static_cast<float>(census_mismatch),
+                                                    static_cast<float>(census_cnt));
+        return fmaf(0.8f, zncc_cost, 0.2f * census_cost);
+    }
+    return zncc_cost;
+}
+
+__device__ float ComputeNCC_RefTangent_Leveled(
+    const RefTangentPatch& patch,
+    const float4& plane,
+    const cudaTextureObject_t src_image,
+    const Camera& src_cam,
+    const float3& delta_t,
+    const PatchMatchParams& params)
+{
+    return ComputeNCC_RefTangent_Core<true>(patch, plane, src_image, src_cam, delta_t, nullptr, params);
+}
+
+__device__ __noinline__ float ComputeNCC_RefTangent_General(
+    const RefTangentPatch& patch,
+    const float4& plane,
+    const cudaTextureObject_t src_image,
+    const Camera& src_cam,
+    const float3& t_sr,
+    const float* __restrict__ R_sr,
+    const PatchMatchParams& params)
+{
+    return ComputeNCC_RefTangent_Core<false>(patch, plane, src_image, src_cam, t_sr, R_sr, params);
+}
+
+__device__ float ComputeNCC_RefTangent(
+    const RefTangentPatch& patch,
+    const Camera& ref_cam,
+    const float4& plane,
+    const cudaTextureObject_t src_image,
+    const Camera& src_cam,
+    const PatchMatchParams& params)
+{
+    float max_r_diff = 0.0f;
+    #pragma unroll
+    for (int r = 0; r < 9; ++r) {
+        max_r_diff = fmaxf(max_r_diff, fabsf(src_cam.R[r] - ref_cam.R[r]));
+    }
+
+    if (max_r_diff < 1e-5f) {
+        // SPHERE_LEVELED fast path: identical rotations => X_s = X_r + (t_src - t_ref)
+        const float3 delta_t = make_float3(
+            src_cam.t[0] - ref_cam.t[0],
+            src_cam.t[1] - ref_cam.t[1],
+            src_cam.t[2] - ref_cam.t[2]);
+        return ComputeNCC_RefTangent_Leveled(patch, plane, src_image, src_cam, delta_t, params);
+    } else {
+        // General rotated cameras: precompute R_sr = R_src * R_ref^T and t_sr = t_src - R_sr * t_ref
+        float R_sr[9];
+        #pragma unroll
+        for (int a = 0; a < 3; ++a) {
+            #pragma unroll
+            for (int b = 0; b < 3; ++b) {
+                R_sr[3 * a + b] = fmaf(src_cam.R[3 * a + 0], ref_cam.R[3 * b + 0],
+                                  fmaf(src_cam.R[3 * a + 1], ref_cam.R[3 * b + 1],
+                                       src_cam.R[3 * a + 2] * ref_cam.R[3 * b + 2]));
+            }
+        }
+        const float3 t_sr = make_float3(
+            src_cam.t[0] - fmaf(R_sr[0], ref_cam.t[0], fmaf(R_sr[1], ref_cam.t[1], R_sr[2] * ref_cam.t[2])),
+            src_cam.t[1] - fmaf(R_sr[3], ref_cam.t[0], fmaf(R_sr[4], ref_cam.t[1], R_sr[5] * ref_cam.t[2])),
+            src_cam.t[2] - fmaf(R_sr[6], ref_cam.t[0], fmaf(R_sr[7], ref_cam.t[1], R_sr[8] * ref_cam.t[2])));
+        return ComputeNCC_RefTangent_General(patch, plane, src_image, src_cam, t_sr, R_sr, params);
+    }
+}
+
+// ============================================================================
+
+__device__ float ComputeMultiViewInitialCostandSelectedViews(const cudaTextureObject_t *images, const Camera *cameras, const int2 p, const float4 plane_hypothesis, unsigned int *selected_views, const PatchMatchParams params, const RefTangentPatch& ref_patch)
 {
     float cost_max = 2.0f;
     float cost_vector[32] = {2.0f};
@@ -560,10 +899,13 @@ __device__ float ComputeMultiViewInitialCostandSelectedViews(const cudaTextureOb
     int num_valid_views = 0;
 
     if (cameras[0].model == SPHERE) {
-        TangentPatch patch;
-        PrecomputeTangentPatch(images[0], cameras[0], p, plane_hypothesis, params, patch);
+        if (!ref_patch.valid) {
+            *selected_views = 0;
+            return cost_max;
+        }
+        #pragma unroll 1
         for (int i = 1; i < params.num_images; ++i) {
-            float c = ComputeNCC_Tangent(patch, images[i], cameras[i], params);
+            float c = ComputeNCC_RefTangent(ref_patch, cameras[0], plane_hypothesis, images[i], cameras[i], params);
             cost_vector[i - 1] = c;
             cost_vector_copy[i - 1] = c;
             cost_count++;
@@ -600,19 +942,70 @@ __device__ float ComputeMultiViewInitialCostandSelectedViews(const cudaTextureOb
                 setBit(*selected_views, i);
             }
         }
-        return cost / top_k;
+        const float avg_cost = cost / top_k;
+        return isfinite(avg_cost) ? avg_cost : cost_max;
     } else {
         return cost_max;
+    }
+}
+
+__device__ float ComputeMultiViewInitialCostandSelectedViews(const cudaTextureObject_t *images, const Camera *cameras, const int2 p, const float4 plane_hypothesis, unsigned int *selected_views, const PatchMatchParams params)
+{
+    RefTangentPatch ref_patch;
+    if (cameras[0].model == SPHERE) {
+        PrecomputeRefTangentPatch(images[0], cameras[0], p, params, ref_patch);
+    }
+    return ComputeMultiViewInitialCostandSelectedViews(images, cameras, p, plane_hypothesis, selected_views, params, ref_patch);
+}
+
+__device__ void ComputeMultiViewCostVector(const cudaTextureObject_t *images, const Camera *cameras, const int2 p, const float4 plane_hypothesis, float *cost_vector, const PatchMatchParams params, const RefTangentPatch& ref_patch)
+{
+    if (cameras[0].model == SPHERE) {
+        if (!ref_patch.valid) {
+            for (int i = 1; i < params.num_images; ++i) {
+                cost_vector[i - 1] = 2.0f;
+            }
+            return;
+        }
+        #pragma unroll 1
+        for (int i = 1; i < params.num_images; ++i) {
+            cost_vector[i - 1] = ComputeNCC_RefTangent(ref_patch, cameras[0], plane_hypothesis, images[i], cameras[i], params);
+        }
+    } else {
+        BilateralPatch patch;
+        PrecomputeBilateralPatch(images[0], cameras[0], p, plane_hypothesis, params, patch);
+        for (int i = 1; i < params.num_images; ++i)
+            cost_vector[i - 1] = ComputeNCC_Bilateral(patch, images[i], cameras[i], params);
+    }
+}
+
+__device__ void ComputeMultiViewCostVector(const cudaTextureObject_t *images, const Camera *cameras, const int2 p, const float4 plane_hypothesis, float *cost_vector, const PatchMatchParams params, const RefTileInfo& ref_tile, const RefTangentPatch& ref_patch)
+{
+    if (cameras[0].model == SPHERE) {
+        if (!ref_patch.valid) {
+            for (int i = 1; i < params.num_images; ++i) {
+                cost_vector[i - 1] = 2.0f;
+            }
+            return;
+        }
+        #pragma unroll 1
+        for (int i = 1; i < params.num_images; ++i) {
+            cost_vector[i - 1] = ComputeNCC_RefTangent(ref_patch, cameras[0], plane_hypothesis, images[i], cameras[i], params);
+        }
+    } else {
+        BilateralPatch patch;
+        PrecomputeBilateralPatch(ref_tile, cameras[0], p, plane_hypothesis, params, patch);
+        for (int i = 1; i < params.num_images; ++i)
+            cost_vector[i - 1] = ComputeNCC_Bilateral(patch, images[i], cameras[i], params);
     }
 }
 
 __device__ void ComputeMultiViewCostVector(const cudaTextureObject_t *images, const Camera *cameras, const int2 p, const float4 plane_hypothesis, float *cost_vector, const PatchMatchParams params)
 {
     if (cameras[0].model == SPHERE) {
-        TangentPatch patch;
-        PrecomputeTangentPatch(images[0], cameras[0], p, plane_hypothesis, params, patch);
-        for (int i = 1; i < params.num_images; ++i)
-            cost_vector[i-1] = ComputeNCC_Tangent(patch, images[i], cameras[i], params);
+        RefTangentPatch ref_patch;
+        PrecomputeRefTangentPatch(images[0], cameras[0], p, params, ref_patch);
+        ComputeMultiViewCostVector(images, cameras, p, plane_hypothesis, cost_vector, params, ref_patch);
     } else {
         BilateralPatch patch;
         PrecomputeBilateralPatch(images[0], cameras[0], p, plane_hypothesis, params, patch);
@@ -625,10 +1018,9 @@ __device__ void ComputeMultiViewCostVector(const cudaTextureObject_t *images, co
 __device__ void ComputeMultiViewCostVector(const cudaTextureObject_t *images, const Camera *cameras, const int2 p, const float4 plane_hypothesis, float *cost_vector, const PatchMatchParams params, const RefTileInfo& ref_tile)
 {
     if (cameras[0].model == SPHERE) {
-        TangentPatch patch;
-        PrecomputeTangentPatch(images[0], cameras[0], p, plane_hypothesis, params, patch);
-        for (int i = 1; i < params.num_images; ++i)
-            cost_vector[i-1] = ComputeNCC_Tangent(patch, images[i], cameras[i], params);
+        RefTangentPatch ref_patch;
+        PrecomputeRefTangentPatch(images[0], cameras[0], p, params, ref_patch);
+        ComputeMultiViewCostVector(images, cameras, p, plane_hypothesis, cost_vector, params, ref_tile, ref_patch);
     } else {
         BilateralPatch patch;
         PrecomputeBilateralPatch(ref_tile, cameras[0], p, plane_hypothesis, params, patch);
@@ -647,13 +1039,23 @@ __device__ float ComputeGeomConsistencyCost(const cudaTextureObject_t depth_imag
     float2 src_pt;
     float src_d;
     ProjectonCamera_cu(forward_point, src_camera, src_pt, src_d);
-    const float src_depth = tex2D<float>(depth_image,  (int)src_pt.x + 0.5f, (int)src_pt.y + 0.5f);
+    int sx = __float2int_rn(src_pt.x);
+    int sy = __float2int_rn(src_pt.y);
+    if (src_camera.model == SPHERE) {
+        sx = ((sx % src_camera.width) + src_camera.width) % src_camera.width;
+        sy = max(0, min(src_camera.height - 1, sy));
+    } else {
+        if (sx < 0 || sx >= src_camera.width || sy < 0 || sy >= src_camera.height) {
+            return max_cost;
+        }
+    }
+    const float src_depth = tex2D<float>(depth_image, static_cast<float>(sx) + 0.5f, static_cast<float>(sy) + 0.5f);
 
-    if (src_depth == 0.0f) {
+    if (src_depth <= 0.0f || !isfinite(src_depth)) {
         return max_cost;
     }
 
-    float3 src_3D_pt = Get3DPointonWorld_cu(src_pt.x, src_pt.y, src_depth, src_camera);
+    float3 src_3D_pt = Get3DPointonWorld_cu(static_cast<float>(sx), static_cast<float>(sy), src_depth, src_camera);
 
     float2 backward_point;
     float ref_d;
@@ -664,9 +1066,74 @@ __device__ float ComputeGeomConsistencyCost(const cudaTextureObject_t depth_imag
         const float w = static_cast<float>(ref_camera.width);
         // Branchless shortest-path wrapping: wrap into [-w/2, w/2)
         diff_col -= w * floorf((diff_col + w * 0.5f) * __fdividef(1.0f, w));
+        // Scale horizontal pixel diff by cos(lat) for isotropic angular distance
+        const float lat = -((static_cast<float>(p.y) - ref_camera.params[2]) / static_cast<float>(ref_camera.height)) * CUDART_PI_F;
+        diff_col *= cosf(lat);
     }
     const float diff_row = p.y - backward_point.y;
-    return min(max_cost, sqrt(diff_col * diff_col + diff_row * diff_row));
+    return min(max_cost, sqrtf(diff_col * diff_col + diff_row * diff_row));
+}
+
+// Compute weighted photo (+ optional geometric consistency) cost evaluating ONLY views
+// with view_weights[j] > 0.0f, reusing precomputed RefTangentPatch for SPHERE cameras.
+__device__ float ComputeWeightedMultiViewPhotoGeomCost(
+    const cudaTextureObject_t *images,
+    const cudaTextureObject_t *depth_images,
+    const Camera *cameras,
+    const int2 p,
+    const float4 plane_hypothesis,
+    const float *view_weights,
+    const float weight_norm,
+    const PatchMatchParams &params,
+    const RefTileInfo *ref_tile,
+    const RefTangentPatch *ref_patch)
+{
+    if (!(weight_norm > 1e-6f) || !isfinite(weight_norm)) {
+        return 2.0f;
+    }
+
+    float cost_sum = 0.0f;
+    const int num_src = min(params.num_images - 1, 32);
+
+    if (cameras[0].model == SPHERE) {
+        const bool patch_valid = (ref_patch != nullptr) && ref_patch->valid;
+        #pragma unroll 1
+        for (int j = 0; j < num_src; ++j) {
+            const float vw = view_weights[j];
+            if (vw > 0.0f) {
+                float base_cost = patch_valid
+                    ? ComputeNCC_RefTangent(*ref_patch, cameras[0], plane_hypothesis, images[j + 1], cameras[j + 1], params)
+                    : 2.0f;
+                if (params.geom_consistency) {
+                    base_cost += 0.2f * ComputeGeomConsistencyCost(
+                        depth_images[j + 1], cameras[0], cameras[j + 1], plane_hypothesis, p);
+                }
+                cost_sum += vw * base_cost;
+            }
+        }
+    } else {
+        BilateralPatch patch;
+        if (ref_tile != nullptr) {
+            PrecomputeBilateralPatch(*ref_tile, cameras[0], p, plane_hypothesis, params, patch);
+        } else {
+            PrecomputeBilateralPatch(images[0], cameras[0], p, plane_hypothesis, params, patch);
+        }
+        #pragma unroll 1
+        for (int j = 0; j < num_src; ++j) {
+            const float vw = view_weights[j];
+            if (vw > 0.0f) {
+                float base_cost = ComputeNCC_Bilateral(patch, images[j + 1], cameras[j + 1], params);
+                if (params.geom_consistency) {
+                    base_cost += 0.2f * ComputeGeomConsistencyCost(
+                        depth_images[j + 1], cameras[0], cameras[j + 1], plane_hypothesis, p);
+                }
+                cost_sum += vw * base_cost;
+            }
+        }
+    }
+
+    const float avg_cost = cost_sum / weight_norm;
+    return isfinite(avg_cost) ? avg_cost : 2.0f;
 }
 
 template<bool UseMask>
@@ -700,33 +1167,49 @@ __global__ void RandomInitialization(cudaTextureObjects *texture_objects, const 
         return;
     }
 
+    // Precompute plane-independent reference tangent patch ONCE per pixel for SPHERE
+    // and enforce reference mask sentinel (< 0.0f) even when UseMask=false.
+    RefTangentPatch ref_patch;
+    if (cameras[0].model == SPHERE) {
+        PrecomputeRefTangentPatch(texture_objects[0].images[0], cameras[0], p, params, ref_patch);
+        if (ref_patch.center_ref < 0.0f) {
+            plane_hypotheses[center] = make_float4(0.f, 0.f, 1.f, 0.f);
+            costs[center] = 2.0f;
+            selected_views[center] = 0;
+            return;
+        }
+    }
+
     if (params.planar_prior) {
         // Prior-assisted init: must be checked BEFORE the default random init
         if (plane_masks[center] > 0 && costs[center] >= 0.1f) {
             float perturbation = 0.02f;
 
             float4 plane_hypothesis = prior_planes[center];
-            float depth_perturbed = plane_hypothesis.w;
-            const float depth_min_perturbed = (1 - 3 * perturbation) * depth_perturbed;
-            const float depth_max_perturbed = (1 + 3 * perturbation) * depth_perturbed;
-            depth_perturbed = rng_uniform(&rand_states[center], pixel_key) * (depth_max_perturbed - depth_min_perturbed) + depth_min_perturbed;
+            float depth_prior = ComputeDepthfromPlaneHypothesis(cameras[0], plane_hypothesis, p);
+            const float depth_min_perturbed = fmaxf((1.0f - 3.0f * perturbation) * depth_prior, params.depth_min);
+            const float depth_max_perturbed = fminf((1.0f + 3.0f * perturbation) * depth_prior, params.depth_max);
+            float depth_perturbed = (depth_max_perturbed > depth_min_perturbed)
+                ? (rng_uniform(&rand_states[center], pixel_key) * (depth_max_perturbed - depth_min_perturbed) + depth_min_perturbed)
+                : fminf(fmaxf(depth_prior, params.depth_min), params.depth_max);
             float4 plane_hypothesis_perturbed = GeneratePerturbedNormal(cameras[0], p, plane_hypothesis, &rand_states[center], pixel_key, 3 * perturbation * M_PI);
-            plane_hypothesis_perturbed.w = depth_perturbed;
+            plane_hypothesis_perturbed.w = GetDistance2Origin(cameras[0], p, depth_perturbed, plane_hypothesis_perturbed);
             plane_hypotheses[center] = plane_hypothesis_perturbed;
-            costs[center] = ComputeMultiViewInitialCostandSelectedViews(texture_objects[0].images, cameras, p, plane_hypotheses[center], &selected_views[center], params);
+            costs[center] = ComputeMultiViewInitialCostandSelectedViews(texture_objects[0].images, cameras, p, plane_hypotheses[center], &selected_views[center], params, ref_patch);
         }
         else {
             float4 plane_hypothesis = plane_hypotheses[center];
+            plane_hypothesis = TransformNormal2RefCam(cameras[0], plane_hypothesis);
             float depth = plane_hypothesis.w;
             plane_hypothesis.w = GetDistance2Origin(cameras[0], p, depth, plane_hypothesis);
             plane_hypotheses[center] = plane_hypothesis;
-            costs[center] = ComputeMultiViewInitialCostandSelectedViews(texture_objects[0].images, cameras, p, plane_hypotheses[center], &selected_views[center], params);
+            costs[center] = ComputeMultiViewInitialCostandSelectedViews(texture_objects[0].images, cameras, p, plane_hypotheses[center], &selected_views[center], params, ref_patch);
         }
     }
     else if (!params.geom_consistency && !params.hierarchy) {
         // Default random init
         plane_hypotheses[center] = GenerateRandomPlaneHypothesis(cameras[0], p, &rand_states[center], pixel_key, params.depth_min, params.depth_max);
-        costs[center] = ComputeMultiViewInitialCostandSelectedViews(texture_objects[0].images, cameras, p, plane_hypotheses[center], &selected_views[center], params);
+        costs[center] = ComputeMultiViewInitialCostandSelectedViews(texture_objects[0].images, cameras, p, plane_hypotheses[center], &selected_views[center], params, ref_patch);
     }
     else {
         if(params.upsample) {
@@ -782,19 +1265,16 @@ __global__ void RandomInitialization(cudaTextureObjects *texture_objects, const 
                     n_total_val.z  = n_total_val.z + srcNorm.z;
                 }
             }
-            costs[center] = c_total_val / normalizing_factor;
             DivVec3(&n_total_val, normalizing_factor);
             NormalizeVec3(&n_total_val);
-
-             costs[center] = ComputeMultiViewInitialCostandSelectedViews(texture_objects[0].images, cameras, p, plane_hypotheses[center], &selected_views[center], params);
-            pre_costs[center] = costs[center];
 
             float4 plane_hypothesis = n_total_val;
             plane_hypothesis = TransformNormal2RefCam(cameras[0], plane_hypothesis);
             float depth = plane_hypotheses[center].w;
             plane_hypothesis.w = GetDistance2Origin(cameras[0], p, depth, plane_hypothesis);
             plane_hypotheses[center] = plane_hypothesis;
-            costs[center] = ComputeMultiViewInitialCostandSelectedViews(texture_objects[0].images, cameras, p, plane_hypotheses[center], &selected_views[center], params);
+            costs[center] = ComputeMultiViewInitialCostandSelectedViews(texture_objects[0].images, cameras, p, plane_hypotheses[center], &selected_views[center], params, ref_patch);
+            pre_costs[center] = costs[center];
          }
          else {
              float4 plane_hypothesis;
@@ -808,7 +1288,7 @@ __global__ void RandomInitialization(cudaTextureObjects *texture_objects, const 
              float depth = plane_hypothesis.w;
              plane_hypothesis.w = GetDistance2Origin(cameras[0], p, depth, plane_hypothesis);
              plane_hypotheses[center] = plane_hypothesis;
-             costs[center] = ComputeMultiViewInitialCostandSelectedViews(texture_objects[0].images, cameras, p, plane_hypotheses[center], &selected_views[center], params);
+             costs[center] = ComputeMultiViewInitialCostandSelectedViews(texture_objects[0].images, cameras, p, plane_hypotheses[center], &selected_views[center], params, ref_patch);
          }
     }
 }
@@ -821,192 +1301,140 @@ __device__ __forceinline__ float ApproxAcosSq(float c) {
     float a = acosf(c); return a * a;          // fallback for large angles
 }
 
-__device__ void PlaneHypothesisRefinement(const cudaTextureObject_t *images,
-                                          const cudaTextureObject_t *depth_images,
-                                          const Camera *cameras,
-                                          float4 *plane_hypothesis,
-                                          float *depth,
-                                          float *cost,
-                                          RNGState *rand_state,
-                                          unsigned int pixel_key,
-                                          const float *view_weights,
-                                          const float weight_norm,
-                                          float4 *prior_planes,
-                                          unsigned int *plane_masks,
-                                          float *restricted_cost,
-                                          const int2 p,
-                                          const PatchMatchParams params)
-{
-    // Early exit if no views were selected
-    if (weight_norm <= 0.0f) return;
-
-    const float perturbation = 0.02f;
-    const int center = p.y * cameras[0].width + p.x;
-
-    // ACMMP's prior parameters (preserved)
-    const float gamma = 0.5f;
-    const float depth_sigma = (params.depth_max - params.depth_min) / 64.0f;
-    const float two_depth_sigma_squared = 2 * depth_sigma * depth_sigma;
-    const float angle_sigma = CUDART_PI_F * (5.0f / 180.0f);  // Using CUDART_PI_F for consistency
-    const float two_angle_sigma_squared = 2 * angle_sigma * angle_sigma;
-    const float beta = 0.18f;
-
-    // 1) Random candidate depth generation (improved with ACMH approach)
-    float depth_rand;
-    float4 plane_hypothesis_rand;
-    
-    if (params.planar_prior && plane_masks[center] > 0) {
-        // Use prior-based sampling
-        float depth_prior = ComputeDepthfromPlaneHypothesis(cameras[0], prior_planes[center], p);
-        depth_rand = SampleDepthInv(rand_state, pixel_key,
-                                   fmaxf(depth_prior - 3 * depth_sigma, params.depth_min),
-                                   fminf(depth_prior + 3 * depth_sigma, params.depth_max));
-        plane_hypothesis_rand = GeneratePerturbedNormal(cameras[0], p, prior_planes[center], rand_state, pixel_key, angle_sigma);
-    } else {
-        // Standard random sampling
-        depth_rand = SampleDepthInv(rand_state, pixel_key, params.depth_min, params.depth_max);
-        plane_hypothesis_rand = GenerateRandomNormal(cameras[0], p, rand_state, pixel_key, depth_rand);
-    }
-
-    // 2) Local window around current depth (ACMH's bounded + healed approach)
-    float lo = fmaxf((1.0f - perturbation) * (*depth), params.depth_min);
-    float hi = fminf((1.0f + perturbation) * (*depth), params.depth_max);
-    if (!(hi > lo)) { 
-        lo = params.depth_min; 
-        hi = params.depth_max; 
-    }
-
-    float depth_perturbed = *depth;
-    bool ok = false;
-    for (int k = 0; k < 32; ++k) {
-        float cand = SampleDepthInv(rand_state, pixel_key, lo, hi);
-        if (cand >= params.depth_min && cand <= params.depth_max) {
-            depth_perturbed = cand;
-            ok = true;
-            break;
-        }
-    }
-    if (!ok) {
-        depth_perturbed = fminf(fmaxf(*depth, params.depth_min), params.depth_max);
-    }
-
-    // 3) Slightly perturbed normal around current one
-    float4 plane_hypothesis_perturbed = 
-        GeneratePerturbedNormal(cameras[0], p, *plane_hypothesis, rand_state, pixel_key, perturbation * CUDART_PI_F);
-
-    // 4) Evaluate candidates — with prior guidance, 3 most informative suffice
-    const bool has_prior = params.planar_prior && plane_masks[center] > 0;
-    const int num_planes = has_prior ? 3 : 5;
-    float  depths_arr[5]  = { depth_rand, *depth, depth_rand, *depth, depth_perturbed };
-    float4 normals_arr[5] = { *plane_hypothesis, plane_hypothesis_rand,
-                                   plane_hypothesis_rand, plane_hypothesis_perturbed,
-                                   *plane_hypothesis };
-
-    for (int i = 0; i < num_planes; ++i) {
-        float cost_vector[32] = { 2.0f };
-        float4 temp_plane_hypothesis = normals_arr[i];
-        temp_plane_hypothesis.w = GetDistance2Origin(cameras[0], p, depths_arr[i], temp_plane_hypothesis);
-
-        // Compute multi-view photo-consistency costs
-        ComputeMultiViewCostVector(images, cameras, p, temp_plane_hypothesis, cost_vector, params);
-
-        // Aggregate with view weights (+ optional geom consistency)
-        float temp_cost = 0.0f;
-        for (int j = 0; j < params.num_images - 1; ++j) {
-            if (view_weights[j] > 0.0f) {
-                if (params.geom_consistency) {
-                    temp_cost += view_weights[j] * (cost_vector[j] +
-                                  0.1f * ComputeGeomConsistencyCost(depth_images[j+1],
-                                                                    cameras[0], cameras[j+1],
-                                                                    temp_plane_hypothesis, p));
-                } else {
-                    temp_cost += view_weights[j] * cost_vector[j];
-                }
-            }
-        }
-        if (weight_norm > 0.0f) {
-            temp_cost /= weight_norm;
-        }
-
-        // Validate depth
-        const float depth_before = ComputeDepthfromPlaneHypothesis(cameras[0], temp_plane_hypothesis, p);
-        if (depth_before < params.depth_min || depth_before > params.depth_max || depth_before >= 1e6f) {
-            continue;  // Skip invalid depths
-        }
-
-        // Accept based on prior availability (ACMMP's strength preserved)
-        if (has_prior) {
-            // Prior-based acceptance
-            float depth_prior = ComputeDepthfromPlaneHypothesis(cameras[0], prior_planes[center], p);
-            float depth_diff = depth_before - depth_prior;
-            float angle_cos = Vec3DotVec3(prior_planes[center], temp_plane_hypothesis);
-            float angle_diff_sq = ApproxAcosSq(angle_cos);
-
-            float prior = gamma + expf(-(depth_diff * depth_diff / two_depth_sigma_squared +
-                                         angle_diff_sq / two_angle_sigma_squared));
-            float restricted_temp_cost = expf(-temp_cost * temp_cost / beta) * prior;
-            
-            if (restricted_temp_cost > *restricted_cost) {
-                *depth = depth_before;
-                *plane_hypothesis = temp_plane_hypothesis;
-                *cost = temp_cost;
-                *restricted_cost = restricted_temp_cost;
-            }
-        } else {
-            // Standard acceptance (ACMH's clean approach)
-            if (temp_cost < *cost) {
-                *depth = depth_before;
-                *plane_hypothesis = temp_plane_hypothesis;
-                *cost = temp_cost;
-            }
-        }
-    }
+// Wrap horizontal pixel coordinate modulo image width into [0, width).
+__device__ __forceinline__ int WrapX(int x, int width) {
+    return ((x % width) + width) % width;
 }
 
-// Shared-memory overload: passes reference tile through to bilateral NCC.
-__device__ void PlaneHypothesisRefinement(const cudaTextureObject_t *images,
-                                          const cudaTextureObject_t *depth_images,
-                                          const Camera *cameras,
-                                          float4 *plane_hypothesis,
-                                          float *depth,
-                                          float *cost,
-                                          RNGState *rand_state,
-                                          unsigned int pixel_key,
-                                          const float *view_weights,
-                                          const float weight_norm,
-                                          float4 *prior_planes,
-                                          unsigned int *plane_masks,
-                                          float *restricted_cost,
-                                          const int2 p,
-                                          const PatchMatchParams params,
-                                          const RefTileInfo& ref_tile)
+// Monotone, pixel-level photo-confidence-gated planar prior strength:
+//   cost_ref <= 0.10 -> 0.0 (sharp photometric match: pure photometric MVS, as-built-safe)
+//   cost_ref >= 0.30 -> 1.0 (low-texture region: full BIM/planar guidance)
+// Must be held constant across all candidates compared at a pixel in a given step.
+__device__ __forceinline__ float ComputePriorStrength(float cost_ref) {
+    return fminf(1.0f, fmaxf(0.0f, (cost_ref - 0.10f) / 0.20f));
+}
+
+// Shared restricted-cost evaluator used by both CheckerboardPropagation and PlaneHypothesisRefinement.
+__device__ __forceinline__ float ComputeRestrictedCostWithPrior(
+    float photo_cost,
+    float cand_depth,
+    const float4& cand_plane,
+    float prior_depth,
+    const float4& prior_plane,
+    float prior_strength,
+    float two_depth_sigma_squared,
+    float two_angle_sigma_squared,
+    float beta)
 {
-    if (weight_norm <= 0.0f) return;
+    const float depth_diff = cand_depth - prior_depth;
+    const float angle_cos = Vec3DotVec3(prior_plane, cand_plane);
+    const float angle_diff_sq = ApproxAcosSq(angle_cos);
+    const float depth_term = (depth_diff * depth_diff) / two_depth_sigma_squared;
+    const float angle_term = angle_diff_sq / two_angle_sigma_squared;
+    const float prior_weight = 1.0f + prior_strength * expf(-(depth_term + angle_term));
+    return expf(-photo_cost * photo_cost / beta) * prior_weight;
+}
+
+// Construct a gravity-aligned normal candidate for leveled spherical (equirectangular) cameras
+// where Y is world vertical and X/Z are horizontal.
+__device__ __forceinline__ float4 BuildGravityAlignedNormal(
+    const Camera& cam, const int2 p, const float4& current_normal)
+{
+    const float4 view_dir = GetViewDirection(cam, p, 1.0f);
+    float4 cand = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+    if (fabsf(view_dir.y) > 0.45f) {
+        // Looking toward floor or ceiling: horizontal plane with camera-facing vertical normal
+        cand.y = (view_dir.y > 0.0f) ? -1.0f : 1.0f;
+    } else {
+        // Looking toward walls: snap current normal to vertical (project onto horizontal X/Z plane)
+        const float horiz_sq = fmaf(current_normal.x, current_normal.x, current_normal.z * current_normal.z);
+        if (horiz_sq > 1e-4f) {
+            const float inv_len = rsqrtf(horiz_sq);
+            cand.x = current_normal.x * inv_len;
+            cand.z = current_normal.z * inv_len;
+        } else {
+            const float vd_horiz_sq = fmaf(view_dir.x, view_dir.x, view_dir.z * view_dir.z);
+            if (vd_horiz_sq > 1e-8f) {
+                const float inv_len = rsqrtf(vd_horiz_sq);
+                cand.x = -view_dir.x * inv_len;
+                cand.z = -view_dir.z * inv_len;
+            } else {
+                cand.z = -1.0f;
+            }
+        }
+        // Ensure camera-facing: n . view_dir < 0
+        if (Vec3DotVec3(cand, view_dir) >= 0.0f) {
+            cand.x = -cand.x;
+            cand.z = -cand.z;
+        }
+    }
+    return cand;
+}
+
+// Unified refinement implementation:
+// - Tightens prior depth_sigma to (depth_max - depth_min) / 96.0f (~12 cm) for crisp blank walls.
+// - When has_prior is true, evaluates a 6-candidate mixed BIM + Free Photometric pool:
+//     0: exact unperturbed BIM plane (prior_plane)
+//     1: locally depth-perturbed current plane (depth_perturbed, normal_now)
+//     2: locally normal-perturbed current plane (depth_now, normal_perturbed)
+//     3: tightly depth-perturbed BIM plane (depth_prior +/- 0.08m, prior_plane normal)
+//     4: unrestricted photometric random candidate ([depth_min, depth_max], random normal)
+//     5: gravity-aligned floor/ceiling/vertical-wall candidate at depth_now (SPHERE)
+// - Reuses precomputed RefTangentPatch for SPHERE and evaluates only views with view_weights[j] > 0.
+__device__ void PlaneHypothesisRefinementImpl(const cudaTextureObject_t *images,
+                                              const cudaTextureObject_t *depth_images,
+                                              const Camera *cameras,
+                                              float4 *plane_hypothesis,
+                                              float *depth,
+                                              float *cost,
+                                              RNGState *rand_state,
+                                              unsigned int pixel_key,
+                                              const float *view_weights,
+                                              const float weight_norm,
+                                              float4 *prior_planes,
+                                              unsigned int *plane_masks,
+                                              float *restricted_cost,
+                                              const int2 p,
+                                              const PatchMatchParams params,
+                                              const RefTileInfo *ref_tile,
+                                              const RefTangentPatch *ref_patch)
+{
+    // Early exit if no views were selected
+    if (!(weight_norm > 1e-6f) || !isfinite(weight_norm)) {
+        *cost = 2.0f;
+        return;
+    }
 
     const float perturbation = 0.02f;
     const int center = p.y * cameras[0].width + p.x;
 
-    const float gamma = 0.5f;
-    const float depth_sigma = (params.depth_max - params.depth_min) / 64.0f;
-    const float two_depth_sigma_squared = 2 * depth_sigma * depth_sigma;
+    // Photo-confidence-gated prior parameters (tightened depth_sigma = range / 96.0f)
+    const float depth_sigma = (params.depth_max - params.depth_min) / 96.0f;
+    const float two_depth_sigma_squared = 2.0f * depth_sigma * depth_sigma;
     const float angle_sigma = CUDART_PI_F * (5.0f / 180.0f);
-    const float two_angle_sigma_squared = 2 * angle_sigma * angle_sigma;
+    const float two_angle_sigma_squared = 2.0f * angle_sigma * angle_sigma;
     const float beta = 0.18f;
+    const bool has_prior = params.planar_prior && plane_masks[center] > 0;
 
-    float depth_rand;
-    float4 plane_hypothesis_rand;
-
-    if (params.planar_prior && plane_masks[center] > 0) {
-        float depth_prior = ComputeDepthfromPlaneHypothesis(cameras[0], prior_planes[center], p);
-        depth_rand = SampleDepthInv(rand_state, pixel_key,
-                                   fmaxf(depth_prior - 3 * depth_sigma, params.depth_min),
-                                   fminf(depth_prior + 3 * depth_sigma, params.depth_max));
-        plane_hypothesis_rand = GeneratePerturbedNormal(cameras[0], p, prior_planes[center], rand_state, pixel_key, angle_sigma);
-    } else {
-        depth_rand = SampleDepthInv(rand_state, pixel_key, params.depth_min, params.depth_max);
-        plane_hypothesis_rand = GenerateRandomNormal(cameras[0], p, rand_state, pixel_key, depth_rand);
+    float4 prior_plane = make_float4(0.0f, 0.0f, 1.0f, 0.0f);
+    float depth_prior = 0.0f;
+    float prior_strength = 0.0f;
+    if (has_prior) {
+        prior_plane = prior_planes[center];
+        depth_prior = ComputeDepthfromPlaneHypothesis(cameras[0], prior_plane, p);
+        prior_strength = ComputePriorStrength(*cost);
+        // Recompute baseline restricted_cost with the same prior_strength for strict comparability
+        *restricted_cost = ComputeRestrictedCostWithPrior(
+            *cost, *depth, *plane_hypothesis,
+            depth_prior, prior_plane, prior_strength,
+            two_depth_sigma_squared, two_angle_sigma_squared, beta);
     }
 
+    // 1) Unrestricted photometric random candidate (never confined to BIM, so as-built discovery stays free)
+    const float depth_rand = SampleDepthInv(rand_state, pixel_key, params.depth_min, params.depth_max);
+    const float4 plane_hypothesis_rand = GenerateRandomNormal(cameras[0], p, rand_state, pixel_key, depth_rand);
+
+    // 2) Local window around current depth (ACMH's bounded + healed approach)
     float lo = fmaxf((1.0f - perturbation) * (*depth), params.depth_min);
     float hi = fminf((1.0f + perturbation) * (*depth), params.depth_max);
     if (!(hi > lo)) {
@@ -1028,54 +1456,68 @@ __device__ void PlaneHypothesisRefinement(const cudaTextureObject_t *images,
         depth_perturbed = fminf(fmaxf(*depth, params.depth_min), params.depth_max);
     }
 
-    float4 plane_hypothesis_perturbed =
+    // 3) Slightly perturbed normal around current one
+    const float4 plane_hypothesis_perturbed =
         GeneratePerturbedNormal(cameras[0], p, *plane_hypothesis, rand_state, pixel_key, perturbation * CUDART_PI_F);
 
-    const bool has_prior = params.planar_prior && plane_masks[center] > 0;
-    const int num_planes = has_prior ? 3 : 5;
-    float  depths_arr[5]  = { depth_rand, *depth, depth_rand, *depth, depth_perturbed };
-    float4 normals_arr[5] = { *plane_hypothesis, plane_hypothesis_rand,
-                                   plane_hypothesis_rand, plane_hypothesis_perturbed,
-                                   *plane_hypothesis };
+    // 4) Build candidate pool (5 for pinhole, 6 with gravity-aligned normal for SPHERE)
+    const bool is_sphere = (cameras[0].model == SPHERE);
+    const int num_planes = is_sphere ? 6 : 5;
+    const float4 gravity_normal = is_sphere
+        ? BuildGravityAlignedNormal(cameras[0], p, *plane_hypothesis)
+        : *plane_hypothesis;
 
+    float depths_arr[6];
+    float4 normals_arr[6];
+    if (has_prior) {
+        // Tightly depth-perturbed BIM plane (depth_prior +/- 0.08m, prior_plane normal)
+        const float bim_lo = fmaxf(depth_prior - 0.08f, params.depth_min);
+        const float bim_hi = fminf(depth_prior + 0.08f, params.depth_max);
+        const float depth_bim_perturbed = (bim_hi > bim_lo)
+            ? fmaf(rng_uniform(rand_state, pixel_key), bim_hi - bim_lo, bim_lo)
+            : fminf(fmaxf(depth_prior, params.depth_min), params.depth_max);
+
+        depths_arr[0]  = depth_prior;          normals_arr[0] = prior_plane;                // 0: Exact unperturbed BIM plane
+        depths_arr[1]  = depth_perturbed;      normals_arr[1] = *plane_hypothesis;          // 1: Locally depth-perturbed current
+        depths_arr[2]  = *depth;               normals_arr[2] = plane_hypothesis_perturbed; // 2: Locally normal-perturbed current
+        depths_arr[3]  = depth_bim_perturbed;  normals_arr[3] = prior_plane;                // 3: Tightly depth-perturbed BIM (+/-0.08m)
+        depths_arr[4]  = depth_rand;           normals_arr[4] = plane_hypothesis_rand;      // 4: Unrestricted random photometric
+        depths_arr[5]  = *depth;               normals_arr[5] = gravity_normal;             // 5: Gravity-aligned (SPHERE)
+    } else {
+        depths_arr[0]  = depth_rand;           normals_arr[0] = *plane_hypothesis;
+        depths_arr[1]  = *depth;               normals_arr[1] = plane_hypothesis_rand;
+        depths_arr[2]  = depth_rand;           normals_arr[2] = plane_hypothesis_rand;
+        depths_arr[3]  = *depth;               normals_arr[3] = plane_hypothesis_perturbed;
+        depths_arr[4]  = depth_perturbed;      normals_arr[4] = *plane_hypothesis;
+        depths_arr[5]  = *depth;               normals_arr[5] = gravity_normal;
+    }
+
+    #pragma unroll 1
     for (int i = 0; i < num_planes; ++i) {
-        float cost_vector[32] = { 2.0f };
-        float4 temp_plane_hypothesis = normals_arr[i];
-        temp_plane_hypothesis.w = GetDistance2Origin(cameras[0], p, depths_arr[i], temp_plane_hypothesis);
-
-        ComputeMultiViewCostVector(images, cameras, p, temp_plane_hypothesis, cost_vector, params, ref_tile);
-
-        float temp_cost = 0.0f;
-        for (int j = 0; j < params.num_images - 1; ++j) {
-            if (view_weights[j] > 0.0f) {
-                if (params.geom_consistency) {
-                    temp_cost += view_weights[j] * (cost_vector[j] +
-                                  0.1f * ComputeGeomConsistencyCost(depth_images[j+1],
-                                                                    cameras[0], cameras[j+1],
-                                                                    temp_plane_hypothesis, p));
-                } else {
-                    temp_cost += view_weights[j] * cost_vector[j];
-                }
-            }
-        }
-        if (weight_norm > 0.0f) {
-            temp_cost /= weight_norm;
+        float4 temp_plane_hypothesis;
+        if (has_prior && i == 0) {
+            temp_plane_hypothesis = prior_plane;
+        } else {
+            temp_plane_hypothesis = normals_arr[i];
+            temp_plane_hypothesis.w = GetDistance2Origin(cameras[0], p, depths_arr[i], temp_plane_hypothesis);
         }
 
+        // Validate depth before paying for multi-view cost evaluation
         const float depth_before = ComputeDepthfromPlaneHypothesis(cameras[0], temp_plane_hypothesis, p);
         if (depth_before < params.depth_min || depth_before > params.depth_max || depth_before >= 1e6f) {
             continue;
         }
 
-        if (has_prior) {
-            float depth_prior = ComputeDepthfromPlaneHypothesis(cameras[0], prior_planes[center], p);
-            float depth_diff = depth_before - depth_prior;
-            float angle_cos = Vec3DotVec3(prior_planes[center], temp_plane_hypothesis);
-            float angle_diff_sq = ApproxAcosSq(angle_cos);
+        const float temp_cost = ComputeWeightedMultiViewPhotoGeomCost(
+            images, depth_images, cameras, p, temp_plane_hypothesis,
+            view_weights, weight_norm, params, ref_tile, ref_patch);
 
-            float prior = gamma + expf(-(depth_diff * depth_diff / two_depth_sigma_squared +
-                                         angle_diff_sq / two_angle_sigma_squared));
-            float restricted_temp_cost = expf(-temp_cost * temp_cost / beta) * prior;
+        // Accept based on prior availability (photo-confidence-gated)
+        if (has_prior) {
+            const float restricted_temp_cost = ComputeRestrictedCostWithPrior(
+                temp_cost, depth_before, temp_plane_hypothesis,
+                depth_prior, prior_plane, prior_strength,
+                two_depth_sigma_squared, two_angle_sigma_squared, beta);
 
             if (restricted_temp_cost > *restricted_cost) {
                 *depth = depth_before;
@@ -1093,7 +1535,91 @@ __device__ void PlaneHypothesisRefinement(const cudaTextureObject_t *images,
     }
 }
 
-// Find best neighbor along a checkerboard direction with bounds checking
+__device__ void PlaneHypothesisRefinement(const cudaTextureObject_t *images,
+                                          const cudaTextureObject_t *depth_images,
+                                          const Camera *cameras,
+                                          float4 *plane_hypothesis,
+                                          float *depth,
+                                          float *cost,
+                                          RNGState *rand_state,
+                                          unsigned int pixel_key,
+                                          const float *view_weights,
+                                          const float weight_norm,
+                                          float4 *prior_planes,
+                                          unsigned int *plane_masks,
+                                          float *restricted_cost,
+                                          const int2 p,
+                                          const PatchMatchParams params)
+{
+    RefTangentPatch ref_patch;
+    const RefTangentPatch *ref_patch_ptr = nullptr;
+    if (cameras[0].model == SPHERE) {
+        PrecomputeRefTangentPatch(images[0], cameras[0], p, params, ref_patch);
+        ref_patch_ptr = &ref_patch;
+    }
+    PlaneHypothesisRefinementImpl(
+        images, depth_images, cameras, plane_hypothesis, depth, cost,
+        rand_state, pixel_key, view_weights, weight_norm, prior_planes,
+        plane_masks, restricted_cost, p, params, nullptr, ref_patch_ptr);
+}
+
+// Shared-memory overload: passes reference tile through to bilateral NCC.
+__device__ void PlaneHypothesisRefinement(const cudaTextureObject_t *images,
+                                          const cudaTextureObject_t *depth_images,
+                                          const Camera *cameras,
+                                          float4 *plane_hypothesis,
+                                          float *depth,
+                                          float *cost,
+                                          RNGState *rand_state,
+                                          unsigned int pixel_key,
+                                          const float *view_weights,
+                                          const float weight_norm,
+                                          float4 *prior_planes,
+                                          unsigned int *plane_masks,
+                                          float *restricted_cost,
+                                          const int2 p,
+                                          const PatchMatchParams params,
+                                          const RefTileInfo& ref_tile)
+{
+    RefTangentPatch ref_patch;
+    const RefTangentPatch *ref_patch_ptr = nullptr;
+    if (cameras[0].model == SPHERE) {
+        PrecomputeRefTangentPatch(images[0], cameras[0], p, params, ref_patch);
+        ref_patch_ptr = &ref_patch;
+    }
+    PlaneHypothesisRefinementImpl(
+        images, depth_images, cameras, plane_hypothesis, depth, cost,
+        rand_state, pixel_key, view_weights, weight_norm, prior_planes,
+        plane_masks, restricted_cost, p, params, &ref_tile, ref_patch_ptr);
+}
+
+// Precomputed RefTangentPatch overload: reuses pixel's RefTangentPatch with zero recomputation.
+__device__ void PlaneHypothesisRefinement(const cudaTextureObject_t *images,
+                                          const cudaTextureObject_t *depth_images,
+                                          const Camera *cameras,
+                                          float4 *plane_hypothesis,
+                                          float *depth,
+                                          float *cost,
+                                          RNGState *rand_state,
+                                          unsigned int pixel_key,
+                                          const float *view_weights,
+                                          const float weight_norm,
+                                          float4 *prior_planes,
+                                          unsigned int *plane_masks,
+                                          float *restricted_cost,
+                                          const int2 p,
+                                          const PatchMatchParams params,
+                                          const RefTileInfo& ref_tile,
+                                          const RefTangentPatch& ref_patch)
+{
+    PlaneHypothesisRefinementImpl(
+        images, depth_images, cameras, plane_hypothesis, depth, cost,
+        rand_state, pixel_key, view_weights, weight_norm, prior_planes,
+        plane_masks, restricted_cost, p, params, &ref_tile, &ref_patch);
+}
+
+// Find best neighbor along a checkerboard direction with bounds checking.
+// For SPHERE cameras, horizontal offsets scale by h_scale (~1/cos(lat)) and wrap modulo width.
 __device__ __forceinline__ int FindBestNeighborInDirection(
     const float* costs, 
     const int center, 
@@ -1101,7 +1627,9 @@ __device__ __forceinline__ int FindBestNeighborInDirection(
     const int height, 
     const int2 p, 
     const int direction,
-    const int base_offset)
+    const int base_offset,
+    const bool is_sphere,
+    const int h_scale)
 {
     // Validate base offset is within bounds
     if (base_offset < 0 || base_offset >= width * height) {
@@ -1135,23 +1663,47 @@ __device__ __forceinline__ int FindBestNeighborInDirection(
         }
     }
     else if (direction == 5) { // left_far
-        for (int i = 1; i < 11; ++i) {
-            if (p.x > 2 + 2 * i) {
-                int point_temp = base_offset - 2 * i;
-                if (point_temp >= 0 && point_temp < width * height && costs[point_temp] < cost_min) {
+        if (is_sphere) {
+            const int row_base = p.y * width;
+            for (int i = 1; i < 11; ++i) {
+                const int nx = WrapX(p.x - (3 + 2 * i) * h_scale, width);
+                const int point_temp = row_base + nx;
+                if (costs[point_temp] < cost_min) {
                     cost_min = costs[point_temp];
                     cost_min_point = point_temp;
+                }
+            }
+        } else {
+            for (int i = 1; i < 11; ++i) {
+                if (p.x > 2 + 2 * i) {
+                    int point_temp = base_offset - 2 * i;
+                    if (point_temp >= 0 && point_temp < width * height && costs[point_temp] < cost_min) {
+                        cost_min = costs[point_temp];
+                        cost_min_point = point_temp;
+                    }
                 }
             }
         }
     }
     else if (direction == 7) { // right_far
-        for (int i = 1; i < 11; ++i) {
-            if (p.x < width - 3 - 2 * i) {
-                int point_temp = base_offset + 2 * i;
-                if (point_temp >= 0 && point_temp < width * height && costs[point_temp] < cost_min) {
+        if (is_sphere) {
+            const int row_base = p.y * width;
+            for (int i = 1; i < 11; ++i) {
+                const int nx = WrapX(p.x + (3 + 2 * i) * h_scale, width);
+                const int point_temp = row_base + nx;
+                if (costs[point_temp] < cost_min) {
                     cost_min = costs[point_temp];
                     cost_min_point = point_temp;
+                }
+            }
+        } else {
+            for (int i = 1; i < 11; ++i) {
+                if (p.x < width - 3 - 2 * i) {
+                    int point_temp = base_offset + 2 * i;
+                    if (point_temp >= 0 && point_temp < width * height && costs[point_temp] < cost_min) {
+                        cost_min = costs[point_temp];
+                        cost_min_point = point_temp;
+                    }
                 }
             }
         }
@@ -1161,21 +1713,37 @@ __device__ __forceinline__ int FindBestNeighborInDirection(
         for (int i = 0; i < 3; ++i) {
             bool valid_y = (direction == 0) ? (p.y > 1 + i) : (p.y < height - 2 - i);
             if (valid_y) {
-                const int y_offset = y_sign * (1 + i) * width;
-                const int x_offset = 1 + i;
-                
-                if (p.x > i) {
-                    int point_temp = base_offset + y_offset - x_offset;
-                    if (point_temp >= 0 && point_temp < width * height && costs[point_temp] < cost_min) {
-                        cost_min = costs[point_temp];
-                        cost_min_point = point_temp;
+                if (is_sphere) {
+                    const int ny = p.y + y_sign * (2 + i);
+                    const int row_base = ny * width;
+                    const int dx = (1 + i) * h_scale;
+                    const int pt_l = row_base + WrapX(p.x - dx, width);
+                    if (costs[pt_l] < cost_min) {
+                        cost_min = costs[pt_l];
+                        cost_min_point = pt_l;
                     }
-                }
-                if (p.x < width - 1 - i) {
-                    int point_temp = base_offset + y_offset + x_offset;
-                    if (point_temp >= 0 && point_temp < width * height && costs[point_temp] < cost_min) {
-                        cost_min = costs[point_temp];
-                        cost_min_point = point_temp;
+                    const int pt_r = row_base + WrapX(p.x + dx, width);
+                    if (costs[pt_r] < cost_min) {
+                        cost_min = costs[pt_r];
+                        cost_min_point = pt_r;
+                    }
+                } else {
+                    const int y_offset = y_sign * (1 + i) * width;
+                    const int x_offset = 1 + i;
+                    
+                    if (p.x > i) {
+                        int point_temp = base_offset + y_offset - x_offset;
+                        if (point_temp >= 0 && point_temp < width * height && costs[point_temp] < cost_min) {
+                            cost_min = costs[point_temp];
+                            cost_min_point = point_temp;
+                        }
+                    }
+                    if (p.x < width - 1 - i) {
+                        int point_temp = base_offset + y_offset + x_offset;
+                        if (point_temp >= 0 && point_temp < width * height && costs[point_temp] < cost_min) {
+                            cost_min = costs[point_temp];
+                            cost_min_point = point_temp;
+                        }
                     }
                 }
             }
@@ -1184,23 +1752,41 @@ __device__ __forceinline__ int FindBestNeighborInDirection(
     else if (direction == 4 || direction == 6) { // left_near, right_near
         const int x_sign = (direction == 4) ? -1 : 1;
         for (int i = 0; i < 3; ++i) {
-            bool valid_x = (direction == 4) ? (p.x > 1 + i) : (p.x < width - 2 - i);
-            if (valid_x) {
-                const int x_offset = x_sign * (1 + i);
-                const int y_offset = (1 + i) * width;
-                
+            if (is_sphere) {
+                const int nx = WrapX(p.x + x_sign * (2 + i) * h_scale, width);
                 if (p.y > i) {
-                    int point_temp = base_offset + x_offset - y_offset;
-                    if (point_temp >= 0 && point_temp < width * height && costs[point_temp] < cost_min) {
-                        cost_min = costs[point_temp];
-                        cost_min_point = point_temp;
+                    const int pt_u = (p.y - (1 + i)) * width + nx;
+                    if (costs[pt_u] < cost_min) {
+                        cost_min = costs[pt_u];
+                        cost_min_point = pt_u;
                     }
                 }
                 if (p.y < height - 1 - i) {
-                    int point_temp = base_offset + x_offset + y_offset;
-                    if (point_temp >= 0 && point_temp < width * height && costs[point_temp] < cost_min) {
-                        cost_min = costs[point_temp];
-                        cost_min_point = point_temp;
+                    const int pt_d = (p.y + (1 + i)) * width + nx;
+                    if (costs[pt_d] < cost_min) {
+                        cost_min = costs[pt_d];
+                        cost_min_point = pt_d;
+                    }
+                }
+            } else {
+                bool valid_x = (direction == 4) ? (p.x > 1 + i) : (p.x < width - 2 - i);
+                if (valid_x) {
+                    const int x_offset = x_sign * (1 + i);
+                    const int y_offset = (1 + i) * width;
+                    
+                    if (p.y > i) {
+                        int point_temp = base_offset + x_offset - y_offset;
+                        if (point_temp >= 0 && point_temp < width * height && costs[point_temp] < cost_min) {
+                            cost_min = costs[point_temp];
+                            cost_min_point = point_temp;
+                        }
+                    }
+                    if (p.y < height - 1 - i) {
+                        int point_temp = base_offset + x_offset + y_offset;
+                        if (point_temp >= 0 && point_temp < width * height && costs[point_temp] < cost_min) {
+                            cost_min = costs[point_temp];
+                            cost_min_point = point_temp;
+                        }
                     }
                 }
             }
@@ -1218,21 +1804,32 @@ __device__ __forceinline__ void ComputeViewSelectionPriors(
     const int center,
     const int width,
     const int height,
-    const int num_images)
+    const int num_images,
+    const bool is_sphere,
+    const int h_scale)
 {
     // Initialize priors safely
     for (int i = 0; i < num_images - 1 && i < 32; ++i) {
         view_selection_priors[i] = 0.0f;
     }
-    
-    // Neighbor offsets for near directions only
-    const int neighbor_offsets[4] = {-width, width, -1, 1}; // up, down, left, right
+
+    const int px = center % width;
+    const int py = center / width;
+    const int left_x  = is_sphere ? WrapX(px - h_scale, width) : (px - 1);
+    const int right_x = is_sphere ? WrapX(px + h_scale, width) : (px + 1);
+
+    // Near neighbor positions: up (0), down (2), left (4), right (6)
+    const int neighbor_positions[4] = {
+        (py > 0) ? (center - width) : -1,
+        (py < height - 1) ? (center + width) : -1,
+        (left_x >= 0 && left_x < width) ? (py * width + left_x) : -1,
+        (right_x >= 0 && right_x < width) ? (py * width + right_x) : -1
+    };
     const int neighbor_dirs[4] = {0, 2, 4, 6};
-    
+
     for (int i = 0; i < 4; ++i) {
         if (valid_directions[neighbor_dirs[i]]) {
-            const int neighbor_pos = center + neighbor_offsets[i];
-            // Validate neighbor position
+            const int neighbor_pos = neighbor_positions[i];
             if (neighbor_pos >= 0 && neighbor_pos < width * height) {
                 for (int j = 0; j < num_images - 1 && j < 32; ++j) {
                     const float weight = isSet(selected_views[neighbor_pos], j) ? 0.9f : 0.1f;
@@ -1299,7 +1896,13 @@ __device__ __forceinline__ void ComputeFinalCosts(
     const int2 p,
     const PatchMatchParams& params)
 {
-    const float inv_weight_norm = (weight_norm > 1e-6f) ? (1.0f / weight_norm) : 0.0f;
+    if (!(weight_norm > 1e-6f) || !isfinite(weight_norm)) {
+        for (int i = 0; i < 8; ++i) {
+            final_costs[i] = 2.0f;
+        }
+        return;
+    }
+    const float inv_weight_norm = 1.0f / weight_norm;
     
     for (int i = 0; i < 8; ++i) {
         if (valid_directions[i]) {
@@ -1316,7 +1919,7 @@ __device__ __forceinline__ void ComputeFinalCosts(
                     cost_sum += view_weights[j] * base_cost;
                 }
             }
-            final_costs[i] = cost_sum * inv_weight_norm;
+            final_costs[i] = isfinite(cost_sum) ? (cost_sum * inv_weight_norm) : 2.0f;
         } else {
             final_costs[i] = 2.0f; // High cost for invalid directions
         }
@@ -1366,23 +1969,34 @@ __device__ void CheckerboardPropagation(
         return;
     }
 
-    // Early termination: skip pixels that have already converged
-    if (iter > 0) {
-        float current_cost = costs[center];
-        float prev_cost = pre_costs[center];
-        if (current_cost < 0.1f && fabsf(current_cost - prev_cost) < 0.002f) {
-            return;  // Already converged
+    // Calculate neighbor positions with bounds checking.
+    // For spherical cameras, scale horizontal stride by ~1/cos(lat) for uniform angular
+    // coverage near ceilings/floors and wrap x modulo width across the lon = +-180 deg seam.
+    const bool is_sphere = (cameras[0].model == SPHERE);
+
+    // Precompute plane-independent reference tangent patch ONCE per pixel (reused across
+    // all 8 propagated neighbors + 1 current hypothesis + 6 refinement candidates).
+    RefTangentPatch ref_patch;
+    if (is_sphere) {
+        PrecomputeRefTangentPatch(images[0], cameras[0], p, params, ref_patch);
+        // Reference mask enforcement: skip masked pixels encoded as -4096.0f
+        if (ref_patch.center_ref < 0.0f) {
+            return;
         }
     }
 
-    // Calculate neighbor positions with bounds checking
-    // For spherical cameras, horizontal neighbors wrap around the seam
-    const bool is_sphere = (cameras[0].model == SPHERE);
+    int h_scale = 1;
+    if (is_sphere) {
+        const float lat = -((static_cast<float>(p.y) - cameras[0].params[2]) / static_cast<float>(height)) * CUDART_PI_F;
+        // Restrict h_scale to odd integers {1, 3} to preserve red/black checkerboard parity
+        const int raw_h = min(4, max(1, static_cast<int>(roundf(1.0f / fmaxf(0.25f, cosf(lat))))));
+        h_scale = (raw_h >= 3) ? 3 : 1;
+    }
 
-    int left_near_x  = is_sphere ? ((p.x - 1 + width) % width) : (p.x - 1);
-    int left_far_x   = is_sphere ? ((p.x - 3 + width) % width) : (p.x - 3);
-    int right_near_x = is_sphere ? ((p.x + 1) % width) : (p.x + 1);
-    int right_far_x  = is_sphere ? ((p.x + 3) % width) : (p.x + 3);
+    int left_near_x  = is_sphere ? WrapX(p.x - 1 * h_scale, width) : (p.x - 1);
+    int left_far_x   = is_sphere ? WrapX(p.x - 3 * h_scale, width) : (p.x - 3);
+    int right_near_x = is_sphere ? WrapX(p.x + 1 * h_scale, width) : (p.x + 1);
+    int right_far_x  = is_sphere ? WrapX(p.x + 3 * h_scale, width) : (p.x + 3);
 
     int left_near = p.y * width + left_near_x;
     int left_far = p.y * width + left_far_x;
@@ -1398,104 +2012,62 @@ __device__ void CheckerboardPropagation(
     // With --maxrregcount=96 + __launch_bounds__(512,2), the compiler will
     // naturally spill this large array to L1-cached local memory.
     float cost_array[8][32];
-    // Initialize cost array
     for (int i = 0; i < 8; ++i) {
         for (int j = 0; j < 32; ++j) {
             cost_array[i][j] = 2.0f;
         }
     }
-    
-    bool flag[8] = {false};
-    int num_valid_pixels = 0;
-    const int positions[8] = {up_near, up_far, down_near, down_far, left_near, left_far, right_near, right_far};
 
-    // Neighbor cost caching: skip expensive NCC for converged neighbors (iter > 0).
-    // A neighbor is "converged" if its cost hasn't changed between iterations.
-    // In that case, fill cost_array with the neighbor's stored cost as proxy.
-    #define EVAL_NEIGHBOR(dir_idx, neighbor_pos) do { \
-        if (iter > 0 && (neighbor_pos) >= 0 && (neighbor_pos) < width * height && \
-            fabsf(costs[neighbor_pos] - pre_costs[neighbor_pos]) < 0.001f) { \
-            const float proxy = costs[neighbor_pos]; \
-            for (int _v = 0; _v < 32; ++_v) cost_array[dir_idx][_v] = proxy; \
-        } else { \
-            ComputeMultiViewCostVector(images, cameras, p, plane_hypotheses[neighbor_pos], cost_array[dir_idx], params, ref_tile); \
-        } \
-    } while(0)
+    bool flag[8] = {false};
 
     if (p.y > 2) {
         flag[1] = true;
-        num_valid_pixels++;
-        up_far = FindBestNeighborInDirection(costs, center, width, height, p, 1, up_far);
-        EVAL_NEIGHBOR(1, up_far);
+        up_far = FindBestNeighborInDirection(costs, center, width, height, p, 1, up_far, is_sphere, h_scale);
     }
-
     if (p.y < height - 3) {
         flag[3] = true;
-        num_valid_pixels++;
-        down_far = FindBestNeighborInDirection(costs, center, width, height, p, 3, down_far);
-        EVAL_NEIGHBOR(3, down_far);
+        down_far = FindBestNeighborInDirection(costs, center, width, height, p, 3, down_far, is_sphere, h_scale);
     }
-
     if (p.x > 2 || is_sphere) {
         flag[5] = true;
-        num_valid_pixels++;
-        if (p.x > 2) {
-            left_far = FindBestNeighborInDirection(costs, center, width, height, p, 5, left_far);
-        }
-        EVAL_NEIGHBOR(5, left_far);
+        left_far = FindBestNeighborInDirection(costs, center, width, height, p, 5, left_far, is_sphere, h_scale);
     }
-
     if (p.x < width - 3 || is_sphere) {
         flag[7] = true;
-        num_valid_pixels++;
-        if (p.x < width - 3) {
-            right_far = FindBestNeighborInDirection(costs, center, width, height, p, 7, right_far);
-        }
-        EVAL_NEIGHBOR(7, right_far);
+        right_far = FindBestNeighborInDirection(costs, center, width, height, p, 7, right_far, is_sphere, h_scale);
     }
-
     if (p.y > 0) {
         flag[0] = true;
-        num_valid_pixels++;
-        up_near = FindBestNeighborInDirection(costs, center, width, height, p, 0, up_near);
-        EVAL_NEIGHBOR(0, up_near);
+        up_near = FindBestNeighborInDirection(costs, center, width, height, p, 0, up_near, is_sphere, h_scale);
     }
-
     if (p.y < height - 1) {
         flag[2] = true;
-        num_valid_pixels++;
-        down_near = FindBestNeighborInDirection(costs, center, width, height, p, 2, down_near);
-        EVAL_NEIGHBOR(2, down_near);
+        down_near = FindBestNeighborInDirection(costs, center, width, height, p, 2, down_near, is_sphere, h_scale);
     }
-
     if (p.x > 0 || is_sphere) {
         flag[4] = true;
-        num_valid_pixels++;
-        if (p.x > 0) {
-            left_near = FindBestNeighborInDirection(costs, center, width, height, p, 4, left_near);
-        }
-        EVAL_NEIGHBOR(4, left_near);
+        left_near = FindBestNeighborInDirection(costs, center, width, height, p, 4, left_near, is_sphere, h_scale);
     }
-
     if (p.x < width - 1 || is_sphere) {
         flag[6] = true;
-        num_valid_pixels++;
-        if (p.x < width - 1) {
-            right_near = FindBestNeighborInDirection(costs, center, width, height, p, 6, right_near);
-        }
-        EVAL_NEIGHBOR(6, right_near);
+        right_near = FindBestNeighborInDirection(costs, center, width, height, p, 6, right_near, is_sphere, h_scale);
     }
 
-    #undef EVAL_NEIGHBOR
-
-    // Update positions array with safe values
+    // Update positions array with safe values and evaluate all valid neighbors in one loop
+    // (single call site avoids 8x code duplication and keeps register pressure low).
     const int final_positions[8] = {up_near, up_far, down_near, down_far, left_near, left_far, right_near, right_far};
+    #pragma unroll 1
+    for (int d = 0; d < 8; ++d) {
+        if (flag[d]) {
+            ComputeMultiViewCostVector(images, cameras, p, plane_hypotheses[final_positions[d]], cost_array[d], params, ref_tile, ref_patch);
+        }
+    }
 
     float view_weights[32] = {0.0f};
     float view_selection_priors[32];
     
     ComputeViewSelectionPriors(view_selection_priors, selected_views, flag, 
-                               center, width, height, params.num_images);
+                               center, width, height, params.num_images, is_sphere, h_scale);
 
     float sampling_probs[32];
     ComputeSamplingProbabilities(sampling_probs, cost_array, view_selection_priors, 
@@ -1526,6 +2098,45 @@ __device__ void CheckerboardPropagation(
         }
     }
 
+    // Fallback when view sampling selected zero views:
+    // first reuse previous selected_views[center] if non-zero, otherwise pick best valid finite-cost source view.
+    if (temp_selected_views == 0 || !(weight_norm > 1e-6f)) {
+        const int num_src = min(params.num_images - 1, 32);
+        const unsigned int prev_views = selected_views[center];
+        if (prev_views != 0) {
+            for (int i = 0; i < num_src; ++i) {
+                if (isSet(prev_views, i)) {
+                    view_weights[i] = 1.0f;
+                    setBit(temp_selected_views, i);
+                    weight_norm += 1.0f;
+                    num_selected_view++;
+                }
+            }
+        }
+        if (temp_selected_views == 0 || !(weight_norm > 1e-6f)) {
+            float best_view_cost = 2.0f;
+            int best_view_id = -1;
+            for (int i = 0; i < num_src; ++i) {
+                float min_dir_cost = 2.0f;
+                for (int d = 0; d < 8; ++d) {
+                    if (flag[d] && isfinite(cost_array[d][i]) && cost_array[d][i] < min_dir_cost) {
+                        min_dir_cost = cost_array[d][i];
+                    }
+                }
+                if (min_dir_cost < best_view_cost) {
+                    best_view_cost = min_dir_cost;
+                    best_view_id = i;
+                }
+            }
+            if (best_view_id >= 0) {
+                view_weights[best_view_id] = 1.0f;
+                setBit(temp_selected_views, best_view_id);
+                weight_norm = 1.0f;
+                num_selected_view = 1;
+            }
+        }
+    }
+
     float final_costs[8];
     ComputeFinalCosts(final_costs, cost_array, view_weights, weight_norm,
                       flag, final_positions, depths, cameras, 
@@ -1533,25 +2144,9 @@ __device__ void CheckerboardPropagation(
 
     const int min_cost_idx = FindMinCostIndex(final_costs, 8);
 
-    float cost_vector_now[32];
-    for (int i = 0; i < 32; ++i) {
-        cost_vector_now[i] = 2.0f;
-    }
-    
-    ComputeMultiViewCostVector(images, cameras, p, plane_hypotheses[center], cost_vector_now, params, ref_tile);
-    float cost_now = 0.0f;
-    for (int i = 0; i < params.num_images - 1 && i < 32; ++i) {
-        if (view_weights[i] > 0.0f) {
-            float base_cost = cost_vector_now[i];
-            if (params.geom_consistency) {
-                base_cost += 0.2f * ComputeGeomConsistencyCost(depths[i+1], cameras[0], cameras[i+1], plane_hypotheses[center], p);
-            }
-            cost_now += view_weights[i] * base_cost;
-        }
-    }
-    if (weight_norm > 1e-6f) {
-        cost_now /= weight_norm;
-    }
+    float cost_now = ComputeWeightedMultiViewPhotoGeomCost(
+        images, depths, cameras, p, plane_hypotheses[center],
+        view_weights, weight_norm, params, &ref_tile, &ref_patch);
     costs[center] = cost_now;
 
     float depth_now = ComputeDepthfromPlaneHypothesis(cameras[0], plane_hypotheses[center], p);
@@ -1559,34 +2154,33 @@ __device__ void CheckerboardPropagation(
     
     if (params.planar_prior) {
         float restricted_final_costs[8] = {0.0f};
-        float gamma = 0.5f;
-        float depth_sigma = (params.depth_max - params.depth_min) / 64.0f;
-        float two_depth_sigma_squared = 2 * depth_sigma * depth_sigma;
-        float angle_sigma = M_PI * (5.0f / 180.0f);
-        float two_angle_sigma_squared = 2 * angle_sigma * angle_sigma;
-        float depth_prior = ComputeDepthfromPlaneHypothesis(cameras[0], prior_planes[center], p);
-        float beta = 0.18f;
+        const float depth_sigma = (params.depth_max - params.depth_min) / 96.0f;
+        const float two_depth_sigma_squared = 2.0f * depth_sigma * depth_sigma;
+        const float angle_sigma = CUDART_PI_F * (5.0f / 180.0f);
+        const float two_angle_sigma_squared = 2.0f * angle_sigma * angle_sigma;
+        const float depth_prior = ComputeDepthfromPlaneHypothesis(cameras[0], prior_planes[center], p);
+        const float beta = 0.18f;
 
         if (plane_masks[center] > 0) {
+            // Capture prior_strength once from current photometric cost before comparing candidates
+            const float prior_strength = ComputePriorStrength(cost_now);
             for (int i = 0; i < 8; i++) {
                 if (flag[i]) {
                     float depth_now_temp = ComputeDepthfromPlaneHypothesis(cameras[0], plane_hypotheses[final_positions[i]], p);
-                    float depth_diff = depth_now_temp - depth_prior;
-                    float angle_cos = Vec3DotVec3(prior_planes[center], plane_hypotheses[final_positions[i]]);
-                    float angle_diff_sq = ApproxAcosSq(angle_cos);
-                    float prior = gamma + expf(-(depth_diff * depth_diff / two_depth_sigma_squared + angle_diff_sq / two_angle_sigma_squared));
-                    restricted_final_costs[i] = expf(-final_costs[i] * final_costs[i] / beta) * prior;
+                    restricted_final_costs[i] = ComputeRestrictedCostWithPrior(
+                        final_costs[i], depth_now_temp, plane_hypotheses[final_positions[i]],
+                        depth_prior, prior_planes[center], prior_strength,
+                        two_depth_sigma_squared, two_angle_sigma_squared, beta);
                 }
             }
             const int max_cost_idx = FindMaxCostIndex(restricted_final_costs, 8);
 
-            float restricted_cost_now = 0.0f;
             float depth_now_temp = ComputeDepthfromPlaneHypothesis(cameras[0], plane_hypotheses[center], p);
-            float depth_diff = depth_now_temp - depth_prior;
-            float angle_cos = Vec3DotVec3(prior_planes[center], plane_hypotheses[center]);
-            float angle_diff_sq = ApproxAcosSq(angle_cos);
-            float prior = gamma + expf(-(depth_diff * depth_diff / two_depth_sigma_squared + angle_diff_sq / two_angle_sigma_squared));
-            restricted_cost_now = expf(-cost_now * cost_now / beta) * prior;
+            float restricted_cost_now = ComputeRestrictedCostWithPrior(
+                cost_now, depth_now_temp, plane_hypotheses[center],
+                depth_prior, prior_planes[center], prior_strength,
+                two_depth_sigma_squared, two_angle_sigma_squared, beta);
+            restricted_cost = restricted_cost_now;
 
             if (flag[max_cost_idx]) {
                 float depth_before = ComputeDepthfromPlaneHypothesis(cameras[0], plane_hypotheses[final_positions[max_cost_idx]], p);
@@ -1595,6 +2189,7 @@ __device__ void CheckerboardPropagation(
                     depth_now = depth_before;
                     plane_hypotheses[center] = plane_hypotheses[final_positions[max_cost_idx]];
                     costs[center] = final_costs[max_cost_idx];
+                    cost_now = final_costs[max_cost_idx];
                     restricted_cost = restricted_final_costs[max_cost_idx];
                     selected_views[center] = temp_selected_views;
                 }
@@ -1607,6 +2202,8 @@ __device__ void CheckerboardPropagation(
                 depth_now = depth_before;
                 plane_hypotheses[center] = plane_hypotheses[final_positions[min_cost_idx]];
                 costs[center] = final_costs[min_cost_idx];
+                cost_now = final_costs[min_cost_idx];
+                selected_views[center] = temp_selected_views;
             }
         }
     }
@@ -1623,18 +2220,10 @@ __device__ void CheckerboardPropagation(
         }
     }
 
-    PlaneHypothesisRefinement(images, depths, cameras, &plane_hypotheses_now, &depth_now, &cost_now, &rand_states[center], (unsigned int)center, view_weights, weight_norm, prior_planes, plane_masks, &restricted_cost, p, params, ref_tile);
+    PlaneHypothesisRefinement(images, depths, cameras, &plane_hypotheses_now, &depth_now, &cost_now, &rand_states[center], (unsigned int)center, view_weights, weight_norm, prior_planes, plane_masks, &restricted_cost, p, params, ref_tile, ref_patch);
 
-    if (params.hierarchy) {
-        if (cost_now < pre_costs[center] - 0.1f) {
-            costs[center] = cost_now;
-            plane_hypotheses[center] = plane_hypotheses_now;
-        }
-    }
-    else {
-        costs[center] = cost_now;
-        plane_hypotheses[center] = plane_hypotheses_now;
-    }
+    costs[center] = cost_now;
+    plane_hypotheses[center] = plane_hypotheses_now;
 }
 
 template<bool UseMask>
@@ -1648,29 +2237,31 @@ BlackPixelUpdate(cudaTextureObjects *texture_objects, cudaTextureObjects *textur
     const int col = 2 * tx + (row & 1);
     int2 p = make_int2(col, row);
 
-    // Shared memory tile for reference image (bilateral NCC path).
+    // Shared memory tile for reference image (bilateral NCC path only; skipped on SPHERE).
     // Block covers columns [2*bx*BW .. 2*bx*BW + 2*BW-1], rows [by*BH .. by*BH + BH-1].
-    // Patch radius = 2, so we need a 2-pixel border on each side.
-    constexpr int PATCH_RAD = 2;
-    const int TILE_W = 2 * static_cast<int>(blockDim.x) + 2 * PATCH_RAD;  // 68
-    const int TILE_H = static_cast<int>(blockDim.y) + 2 * PATCH_RAD;       // 20
-    __shared__ float ref_tile_smem[20 * 68];  // 5.3KB — fits easily in SM89 100KB budget
+    // Patch radius = 4 (patch_size = 9), so we need a 4-pixel border on each side.
+    constexpr int PATCH_RAD = 4;
+    const int TILE_W = 2 * static_cast<int>(blockDim.x) + 2 * PATCH_RAD;  // 72
+    const int TILE_H = static_cast<int>(blockDim.y) + 2 * PATCH_RAD;       // 24
+    __shared__ float ref_tile_smem[24 * 72];  // 6.9KB — fits easily in SM89 100KB budget
 
     const int tile_origin_x = blockIdx.x * blockDim.x * 2 - PATCH_RAD;
     const int tile_origin_y = blockIdx.y * blockDim.y - PATCH_RAD;
 
-    // Collaborative load: 512 threads load ceil(1360/512) ≈ 3 pixels each
-    const cudaTextureObject_t ref_image = texture_objects[0].images[0];
-    const int tid = threadIdx.y * blockDim.x + threadIdx.x;
-    const int total_pixels = TILE_W * TILE_H;
-    for (int i = tid; i < total_pixels; i += blockDim.x * blockDim.y) {
-        int ly = i / TILE_W;
-        int lx = i % TILE_W;
-        int gx = tile_origin_x + lx;
-        int gy = tile_origin_y + ly;
-        ref_tile_smem[ly * TILE_W + lx] = tex2D<float>(ref_image, gx + 0.5f, gy + 0.5f);
+    if (cameras[0].model != SPHERE) {
+        // Collaborative load: 512 threads load ceil(1728/512) ≈ 4 pixels each
+        const cudaTextureObject_t ref_image = texture_objects[0].images[0];
+        const int tid = threadIdx.y * blockDim.x + threadIdx.x;
+        const int total_pixels = TILE_W * TILE_H;
+        for (int i = tid; i < total_pixels; i += blockDim.x * blockDim.y) {
+            int ly = i / TILE_W;
+            int lx = i % TILE_W;
+            int gx = tile_origin_x + lx;
+            int gy = tile_origin_y + ly;
+            ref_tile_smem[ly * TILE_W + lx] = tex2D<float>(ref_image, gx + 0.5f, gy + 0.5f);
+        }
+        __syncthreads();
     }
-    __syncthreads();
 
     RefTileInfo ref_tile;
     ref_tile.data = ref_tile_smem;
@@ -1692,26 +2283,28 @@ RedPixelUpdate(cudaTextureObjects *texture_objects, cudaTextureObjects *texture_
     const int col = 2 * tx + (1 - (row & 1));
     int2 p = make_int2(col, row);
 
-    // Shared memory tile for reference image (same layout as BlackPixelUpdate)
-    constexpr int PATCH_RAD = 2;
+    // Shared memory tile for reference image (same layout as BlackPixelUpdate; skipped on SPHERE)
+    constexpr int PATCH_RAD = 4;
     const int TILE_W = 2 * static_cast<int>(blockDim.x) + 2 * PATCH_RAD;
     const int TILE_H = static_cast<int>(blockDim.y) + 2 * PATCH_RAD;
-    __shared__ float ref_tile_smem[20 * 68];
+    __shared__ float ref_tile_smem[24 * 72];
 
     const int tile_origin_x = blockIdx.x * blockDim.x * 2 - PATCH_RAD;
     const int tile_origin_y = blockIdx.y * blockDim.y - PATCH_RAD;
 
-    const cudaTextureObject_t ref_image = texture_objects[0].images[0];
-    const int tid = threadIdx.y * blockDim.x + threadIdx.x;
-    const int total_pixels = TILE_W * TILE_H;
-    for (int i = tid; i < total_pixels; i += blockDim.x * blockDim.y) {
-        int ly = i / TILE_W;
-        int lx = i % TILE_W;
-        int gx = tile_origin_x + lx;
-        int gy = tile_origin_y + ly;
-        ref_tile_smem[ly * TILE_W + lx] = tex2D<float>(ref_image, gx + 0.5f, gy + 0.5f);
+    if (cameras[0].model != SPHERE) {
+        const cudaTextureObject_t ref_image = texture_objects[0].images[0];
+        const int tid = threadIdx.y * blockDim.x + threadIdx.x;
+        const int total_pixels = TILE_W * TILE_H;
+        for (int i = tid; i < total_pixels; i += blockDim.x * blockDim.y) {
+            int ly = i / TILE_W;
+            int lx = i % TILE_W;
+            int gx = tile_origin_x + lx;
+            int gy = tile_origin_y + ly;
+            ref_tile_smem[ly * TILE_W + lx] = tex2D<float>(ref_image, gx + 0.5f, gy + 0.5f);
+        }
+        __syncthreads();
     }
-    __syncthreads();
 
     RefTileInfo ref_tile;
     ref_tile.data = ref_tile_smem;
@@ -1745,6 +2338,9 @@ __global__ void GetDepthandNormal(const Camera * __restrict__ cameras, float4 *p
 }
 
 __device__ __forceinline__ float FindMedianFast(float* arr, int n) {
+    if (n <= 0) {
+        return 0.0f;
+    }
     // For very small arrays, use insertion sort (fastest for n <= 8)
     if (n <= 8) {
         // Insertion sort - optimal for small arrays
@@ -1756,6 +2352,11 @@ __device__ __forceinline__ float FindMedianFast(float* arr, int n) {
                 j--;
             }
             arr[j + 1] = key;
+        }
+        if (n % 2 == 0) {
+            return (arr[n / 2 - 1] + arr[n / 2]) * 0.5f;
+        } else {
+            return arr[n / 2];
         }
     } else {
         // Use partial quickselect for larger arrays
@@ -1785,13 +2386,19 @@ __device__ __forceinline__ float FindMedianFast(float* arr, int n) {
             else if (i > target) right = i - 1;
             else left = i + 1;
         }
-    }
-    
-    // Return median
-    if (n % 2 == 0) {
-        return (arr[n/2 - 1] + arr[n/2]) / 2.0f;
-    } else {
-        return arr[n/2];
+        // Return median
+        if (n % 2 == 0) {
+            // Quickselect partitions arr[0 .. target-1] <= arr[target], so lower median is max(arr[0 .. target-1])
+            float lower_max = arr[0];
+            for (int k = 1; k < target; ++k) {
+                if (arr[k] > lower_max) {
+                    lower_max = arr[k];
+                }
+            }
+            return (lower_max + arr[target]) * 0.5f;
+        } else {
+            return arr[target];
+        }
     }
 }
 
@@ -1832,7 +2439,7 @@ __device__ __constant__ NeighborPattern NEIGHBOR_PATTERNS[20] = {
 
 // Optimized CheckerboardFilter with compile-time mask specialization
 template<bool UseMask>
-__device__ void CheckerboardFilter(const Camera * __restrict__ cameras, float4 *plane_hypotheses, float *costs, const uint8_t *ref_mask, const int2 p)
+__device__ void CheckerboardFilter(const Camera * __restrict__ cameras, float4 *plane_hypotheses, float *costs, const uint8_t *ref_mask, const int2 p, const PatchMatchParams params, const float *depth_in = nullptr)
 {
     const int width = cameras[0].width;
     const int height = cameras[0].height;
@@ -1859,8 +2466,8 @@ __device__ void CheckerboardFilter(const Camera * __restrict__ cameras, float4 *
         return;
     }
 
-    // Early exit for very low cost (unchanged from original)
-    if (costs[center] < 0.001f) {
+    // Early exit for very low positive cost (avoid bypassing filter on stray 0.0f)
+    if (costs[center] > 0.0f && costs[center] < 0.001f) {
         return;
     }
 
@@ -1868,8 +2475,11 @@ __device__ void CheckerboardFilter(const Camera * __restrict__ cameras, float4 *
     float filter[21];
     int index = 0;
 
-    // Always include center pixel
-    filter[index++] = plane_hypotheses[center].w;
+    // Include center pixel if depth is valid
+    const float center_d = (depth_in != nullptr) ? depth_in[center] : plane_hypotheses[center].w;
+    if (isfinite(center_d) && center_d > params.depth_min && center_d < params.depth_max) {
+        filter[index++] = center_d;
+    }
 
     // Precompute width multipliers for efficiency
     const int width_1 = width;
@@ -1882,11 +2492,15 @@ __device__ void CheckerboardFilter(const Camera * __restrict__ cameras, float4 *
     #define WRAPPED_IDX(dx, dy) \
         ((p.y + (dy)) * width + (is_sphere ? (((p.x + (dx)) % width + width) % width) : (p.x + (dx))))
 
-    // Skip masked neighbors (compiled out when UseMask=false)
+    // Skip masked and invalid/zero-depth neighbors (reads from read-only depth_in when provided)
     #define ADD_NEIGHBOR(idx_expr) do { \
         const int _ni = (idx_expr); \
-        if (!(UseMask && ref_mask[_ni])) \
-            filter[index++] = plane_hypotheses[_ni].w; \
+        if (!(UseMask && ref_mask[_ni])) { \
+            const float _d = (depth_in != nullptr) ? depth_in[_ni] : plane_hypotheses[_ni].w; \
+            if (isfinite(_d) && _d > params.depth_min && _d < params.depth_max) { \
+                filter[index++] = _d; \
+            } \
+        } \
     } while(0)
 
     // Optimized neighbor collection using precomputed patterns
@@ -1956,12 +2570,14 @@ __device__ void CheckerboardFilter(const Camera * __restrict__ cameras, float4 *
     #undef ADD_NEIGHBOR
 
     // Fast median computation and assignment
-    const float median_value = FindMedianFast(filter, index);
-    plane_hypotheses[center].w = median_value;
+    if (index > 0) {
+        const float median_value = FindMedianFast(filter, index);
+        plane_hypotheses[center].w = median_value;
+    }
 }
 // Fused depth+normal+filter: GetDepthandNormal + median filter in one kernel
 template<bool UseMask>
-__global__ void PostProcessKernel(const Camera * __restrict__ cameras, float4 *plane_hypotheses, float *costs, const uint8_t *ref_mask, const PatchMatchParams params)
+__global__ void PostProcessKernel(const Camera * __restrict__ cameras, float4 *plane_hypotheses, float *costs, const uint8_t *ref_mask, const PatchMatchParams params, float *depths_out = nullptr)
 {
     const int2 p = make_int2(blockIdx.x * blockDim.x + threadIdx.x, blockIdx.y * blockDim.y + threadIdx.y);
     const int width = cameras[0].width;
@@ -1974,26 +2590,34 @@ __global__ void PostProcessKernel(const Camera * __restrict__ cameras, float4 *p
     // Pole guard
     if (cameras[0].model == SPHERE && IsNearPole(cameras[0], p.x, p.y, 5.0f)) {
         plane_hypotheses[center].w = 0.f;
+        if (depths_out != nullptr) depths_out[center] = 0.f;
         return;
     }
 
     // Zero depth for masked pixels (compiled out when UseMask=false)
     if (UseMask && ref_mask[center]) {
         plane_hypotheses[center] = make_float4(0.f, 0.f, 1.f, 0.f);
+        if (depths_out != nullptr) depths_out[center] = 0.f;
         return;
     }
 
+    if (!isfinite(costs[center])) {
+        costs[center] = 2.0f;
+    }
+
     // Step 1: Compute depth from plane hypothesis and transform normal
-    plane_hypotheses[center].w = ComputeDepthfromPlaneHypothesis(cameras[0], plane_hypotheses[center], p);
+    const float d = ComputeDepthfromPlaneHypothesis(cameras[0], plane_hypotheses[center], p);
+    plane_hypotheses[center].w = d;
     plane_hypotheses[center] = TransformNormal(cameras[0], plane_hypotheses[center]);
+    if (depths_out != nullptr) depths_out[center] = d;
 }
 
-// All-pixel filter: processes both black and red pixels in one launch
+// All-pixel filter: processes both black and red pixels in one launch using read-only depth_in snapshot
 template<bool UseMask>
-__global__ void AllPixelFilter(const Camera * __restrict__ cameras, float4 *plane_hypotheses, float *costs, const uint8_t *ref_mask, const PatchMatchParams params)
+__global__ void AllPixelFilter(const Camera * __restrict__ cameras, float4 *plane_hypotheses, float *costs, const uint8_t *ref_mask, const PatchMatchParams params, const float *depth_in = nullptr)
 {
     const int2 p = make_int2(blockIdx.x * blockDim.x + threadIdx.x, blockIdx.y * blockDim.y + threadIdx.y);
-    CheckerboardFilter<UseMask>(cameras, plane_hypotheses, costs, ref_mask, p);
+    CheckerboardFilter<UseMask>(cameras, plane_hypotheses, costs, ref_mask, p, params, depth_in);
 }
 
 template<bool UseMask>
@@ -2006,7 +2630,7 @@ __global__ void BlackPixelFilter(const Camera * __restrict__ cameras, float4 *pl
         p.y = p.y * 2 + 1;
     }
 
-    CheckerboardFilter<UseMask>(cameras, plane_hypotheses, costs, ref_mask, p);
+    CheckerboardFilter<UseMask>(cameras, plane_hypotheses, costs, ref_mask, p, params, nullptr);
 }
 
 template<bool UseMask>
@@ -2019,7 +2643,7 @@ __global__ void RedPixelFilter(const Camera * __restrict__ cameras, float4 *plan
         p.y = p.y * 2;
     }
 
-    CheckerboardFilter<UseMask>(cameras, plane_hypotheses, costs, ref_mask, p);
+    CheckerboardFilter<UseMask>(cameras, plane_hypotheses, costs, ref_mask, p, params, nullptr);
 }
 
 // ── Item 5: Batch Planar Prior GPU Kernels ────────────────────────────────
@@ -2173,9 +2797,13 @@ __global__ void ComputePriorPlanesKernel(
     nx *= inv_len; ny *= inv_len; nz *= inv_len;
     float d = -(nx * X0[0] + ny * X0[1] + nz * X0[2]);
 
+    // Ensure plane normal faces the camera (n · dir < 0)
+    float4 view_dir = GetViewDirection(cameras[0], p, 1.0f);
+    if (nx * view_dir.x + ny * view_dir.y + nz * view_dir.z > 0.0f) {
+        nx = -nx; ny = -ny; nz = -nz; d = -d;
+    }
+
     // Store as plane params: (nx, ny, nz, d) where plane: nx*x + ny*y + nz*z + d = 0
-    // But the convention in this code stores depth in .w for prior_planes
-    // Actually, prior_planes stores the plane equation and depth is computed via ComputeDepthfromPlaneHypothesis
     float4 plane = make_float4(nx, ny, nz, d);
 
     // Validate: compute depth at current pixel from this plane
@@ -2362,19 +2990,20 @@ void ACMMP::RunPatchMatch(ProblemGPUResources* res, bool skip_host_download) {
         }
     }
 
+    // PostProcess writes a read-only depth snapshot to res->depths_cuda so AllPixelFilter has no in-place race.
     // PostProcess and Filter always use <true> when masks exist to zero masked pixels.
     // These kernels are lightweight — no register pressure concern.
     if (params.has_mask) {
-        PostProcessKernel<true><<<grid_init, blk_init, 0, s>>>(res->cameras_cuda, res->plane_hypotheses_cuda, res->costs_cuda, res->ref_mask_cuda, params);
+        PostProcessKernel<true><<<grid_init, blk_init, 0, s>>>(res->cameras_cuda, res->plane_hypotheses_cuda, res->costs_cuda, res->ref_mask_cuda, params, res->depths_cuda);
         CUDA_CHECK(cudaPeekAtLastError());
 
-        AllPixelFilter<true><<<grid_init, blk_init, 0, s>>>(res->cameras_cuda, res->plane_hypotheses_cuda, res->costs_cuda, res->ref_mask_cuda, params);
+        AllPixelFilter<true><<<grid_init, blk_init, 0, s>>>(res->cameras_cuda, res->plane_hypotheses_cuda, res->costs_cuda, res->ref_mask_cuda, params, res->depths_cuda);
         CUDA_CHECK(cudaPeekAtLastError());
     } else {
-        PostProcessKernel<false><<<grid_init, blk_init, 0, s>>>(res->cameras_cuda, res->plane_hypotheses_cuda, res->costs_cuda, nullptr, params);
+        PostProcessKernel<false><<<grid_init, blk_init, 0, s>>>(res->cameras_cuda, res->plane_hypotheses_cuda, res->costs_cuda, nullptr, params, res->depths_cuda);
         CUDA_CHECK(cudaPeekAtLastError());
 
-        AllPixelFilter<false><<<grid_init, blk_init, 0, s>>>(res->cameras_cuda, res->plane_hypotheses_cuda, res->costs_cuda, nullptr, params);
+        AllPixelFilter<false><<<grid_init, blk_init, 0, s>>>(res->cameras_cuda, res->plane_hypotheses_cuda, res->costs_cuda, nullptr, params, res->depths_cuda);
         CUDA_CHECK(cudaPeekAtLastError());
     }
 
@@ -2437,16 +3066,19 @@ __global__ void JBU_cu(JBUParameters *jp, JBUTexObj *jt, float *depth)
         r_ys = p.y + j;
         r_ys = (r_ys > 0 ? (r_ys < jp[0].height ? r_ys :jp[0].height - 1) : 0) ;
         for (int i = -num_neighbors; i <= num_neighbors; ++i) {
-            // source
-            r_x = o_x + i;
-            r_x = (r_x > 0 ? (r_x < jp[0].s_width ? r_x : jp[0].s_width - 1) : 0);
-           srcPix = tex2D<float>(jt[0].imgs[1], r_x + 0.5f, r_y + 0.5f);
-            // refIm
-            r_xs = p.x + i;
-            r_xs = (r_xs > 0 ? (r_xs < jp[0].width ? r_xs :jp[0].width - 1) : 0) ;
+            // source (wrap horizontally modulo s_width for 360-degree seam)
+            const int r_x_unwrapped = static_cast<int>(floorf(o_x)) + i;
+            r_x = ((r_x_unwrapped % jp[0].s_width) + jp[0].s_width) % jp[0].s_width;
+            srcPix = tex2D<float>(jt[0].imgs[1], r_x + 0.5f, r_y + 0.5f);
+            // Skip masked/invalid zero-depth pixels so they do not bleed into valid neighbors
+            if (srcPix <= 0.0f) {
+                continue;
+            }
+            // refIm (wrap horizontally modulo width)
+            r_xs = (((p.x + i) % jp[0].width) + jp[0].width) % jp[0].width;
             neighborPix = tex2D<float>(jt[0].imgs[0], r_xs + 0.5f, r_ys + 0.5f);
 
-            sgauss = SpatialGauss(o_x, o_y, r_x, r_y, sigmad);
+            sgauss = SpatialGauss(o_x, o_y, static_cast<float>(r_x_unwrapped), static_cast<float>(r_y), sigmad);
             rgauss = RangeGauss(fabs(refPix - neighborPix), sigmar);
             totalgauss = sgauss * rgauss;
             normalizing_factor += totalgauss;
@@ -2454,7 +3086,7 @@ __global__ void JBU_cu(JBUParameters *jp, JBUTexObj *jt, float *depth)
         }
     }
 
-    depth[center] = total_val / normalizing_factor;
+    depth[center] = (normalizing_factor > 1e-6f) ? (total_val / normalizing_factor) : 0.0f;
 
 }
 

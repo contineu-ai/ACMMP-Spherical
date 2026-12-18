@@ -28,7 +28,12 @@
 #include <chrono>
 #include <mutex>
 #include <algorithm>
+#include <cmath>
+#include <cstdint>
 #include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <iomanip>
 #include <condition_variable>
 #include <list>
 
@@ -409,6 +414,16 @@ public:
         }
         temp_stream.flush();
     }
+
+    void writeCompactedPoints(const PointList* points, size_t count) {
+        if (count == 0 || points == nullptr) {
+            return;
+        }
+        std::lock_guard<std::mutex> lock(write_mutex);
+        temp_stream.write(reinterpret_cast<const char*>(points), static_cast<std::streamsize>(count * sizeof(PointList)));
+        point_count += count;
+        temp_stream.flush();
+    }
     
     size_t getPointCount() const {
         std::lock_guard<std::mutex> lock(write_mutex);
@@ -715,7 +730,6 @@ private:
     int* heights_buffer;
     
     PointList* output_points_buffer;
-    int* valid_flags_buffer;
     
     size_t max_textures;
     size_t max_problems;
@@ -743,7 +757,6 @@ private:
         if (widths_buffer) { cudaFree(widths_buffer); widths_buffer = nullptr; }
         if (heights_buffer) { cudaFree(heights_buffer); heights_buffer = nullptr; }
         if (output_points_buffer) { cudaFree(output_points_buffer); output_points_buffer = nullptr; }
-        if (valid_flags_buffer) { cudaFree(valid_flags_buffer); valid_flags_buffer = nullptr; }
         
         buffers_allocated.store(false);
     }
@@ -762,7 +775,6 @@ public:
         widths_buffer = nullptr;
         heights_buffer = nullptr;
         output_points_buffer = nullptr;
-        valid_flags_buffer = nullptr;
         max_textures = 0;
         max_problems = 0;
         max_src_images = 0;
@@ -799,7 +811,7 @@ public:
             max_textures * (3 * sizeof(cudaTextureObject_t) + sizeof(int)) +
             max_problems * 6 * sizeof(int) +
             max_src_images * sizeof(int) +
-            max_pixels * (sizeof(PointList) + sizeof(int));
+            max_pixels * sizeof(PointList);
         
         // Ensure persistent buffers leave at least 2GB for textures + overhead
         size_t min_texture_reserve = static_cast<size_t>(2) * 1024 * 1024 * 1024;
@@ -829,7 +841,6 @@ public:
             CUDA_SAFE_CALL(cudaMalloc(&heights_buffer, max_problems * sizeof(int)));
             
             CUDA_SAFE_CALL(cudaMalloc(&output_points_buffer, max_pixels * sizeof(PointList)));
-            CUDA_SAFE_CALL(cudaMalloc(&valid_flags_buffer, max_pixels * sizeof(int)));
             
             buffers_allocated.store(true);
             
@@ -908,10 +919,6 @@ public:
     PointList* getOutputPointsBuffer(size_t needed) {
         return getBufferSafe(output_points_buffer, needed, max_pixels, "Output points");
     }
-    
-    int* getValidFlagsBuffer(size_t needed) {
-        return getBufferSafe(valid_flags_buffer, needed, max_pixels, "Valid flags");
-    }
 };
 
 // ============================================================================
@@ -923,7 +930,7 @@ struct ImageData {
     cv::Mat_<float> depth;
     cv::Mat_<cv::Vec3f> normal;
     cv::Mat image;
-    cv::Mat_<float> mask;  // Mask image: 0=masked, 1=valid
+    cv::Mat_<float> mask;  // Mask image: >0.5 = masked/invalid, <=0.5 = valid
     bool has_mask = false;  // Flag indicating if mask was loaded
     std::atomic<bool> valid;
     std::chrono::steady_clock::time_point last_accessed;
@@ -961,20 +968,17 @@ private:
         lru_map[image_id] = lru_order.begin();
     }
     
-    void trimCache() {
-        while (cache.size() > max_cache_size && !lru_order.empty()) {
-            int oldest = lru_order.back();
-            lru_order.pop_back();
-            
-            auto lru_it = lru_map.find(oldest);
-            if (lru_it != lru_map.end()) {
-                lru_map.erase(lru_it);
+    void trimCache(const std::unordered_set<int>* protected_ids = nullptr) {
+        if (cache.size() <= max_cache_size) return;
+        for (auto it = lru_order.end(); it != lru_order.begin() && cache.size() > max_cache_size; ) {
+            --it;
+            int candidate = *it;
+            if (protected_ids && protected_ids->find(candidate) != protected_ids->end()) {
+                continue;
             }
-            
-            auto cache_it = cache.find(oldest);
-            if (cache_it != cache.end()) {
-                cache.erase(cache_it);
-            }
+            it = lru_order.erase(it);
+            lru_map.erase(candidate);
+            cache.erase(candidate);
         }
     }
     
@@ -1186,7 +1190,7 @@ private:
             
             // Rescale mask if present
             if (data->has_mask && !data->mask.empty()) {
-                if (scaled_color.cols != old_width || scaled_color.rows != old_height) {
+                if (data->mask.cols != scaled_color.cols || data->mask.rows != scaled_color.rows) {
                     cv::Mat scaled_mask;
                     cv::resize(data->mask, scaled_mask, cv::Size(scaled_color.cols, scaled_color.rows), 
                                0, 0, cv::INTER_NEAREST);
@@ -1231,15 +1235,21 @@ public:
         
         std::vector<std::future<std::shared_ptr<ImageData>>> futures;
         std::vector<int> images_to_load;
+        std::unordered_set<int> protected_ids(image_ids.begin(), image_ids.end());
         
         std::cout << "  Preloading " << image_ids.size() << " images in parallel..." << std::endl;
         auto start_time = std::chrono::high_resolution_clock::now();
         
         {
             std::unique_lock<std::mutex> lock(cache_mutex);
+            if (protected_ids.size() > max_cache_size) {
+                max_cache_size = protected_ids.size() + 10;
+            }
             for (int image_id : image_ids) {
                 if (cache.find(image_id) == cache.end()) {
                     images_to_load.push_back(image_id);
+                } else {
+                    updateLRU(image_id);
                 }
             }
         }
@@ -1264,7 +1274,7 @@ public:
                     loaded_count++;
                 }
             }
-            trimCache();
+            trimCache(&protected_ids);
         }
         
         auto end_time = std::chrono::high_resolution_clock::now();
@@ -1280,7 +1290,8 @@ public:
     }
     
     bool getData(int image_id, Camera& cam, cv::Mat_<float>& depth, 
-                cv::Mat_<cv::Vec3f>& normal, cv::Mat& image) {
+                cv::Mat_<cv::Vec3f>& normal, cv::Mat& image,
+                cv::Mat_<float>* mask_out = nullptr, bool* has_mask_out = nullptr) {
         std::unique_lock<std::mutex> lock(cache_mutex);
         
         auto it = cache.find(image_id);
@@ -1293,6 +1304,8 @@ public:
         depth = data->depth;
         normal = data->normal;
         image = data->image;
+        if (mask_out) *mask_out = data->mask;
+        if (has_mask_out) *has_mask_out = data->has_mask;
         
         updateLRU(image_id);
         data->last_accessed = std::chrono::steady_clock::now();
@@ -1407,8 +1420,10 @@ private:
         cv::Mat_<float> depth;
         cv::Mat_<cv::Vec3f> normal;
         cv::Mat image;
+        cv::Mat_<float> mask;
+        bool has_mask = false;
         
-        if (!loader.getData(image_id, cam, depth, normal, image)) {
+        if (!loader.getData(image_id, cam, depth, normal, image, &mask, &has_mask)) {
             if (tracker) tracker->recordImageFailure(image_id, "texture_data", 
                 "Failed to retrieve cached data");
             return false;
@@ -1506,11 +1521,22 @@ private:
             }
             
             // Create image texture - use scoped allocation
+            // Pack optional mask into alpha channel (.w): 0.0f = masked/invalid, 1.0f = valid
             {
                 cv::Mat rgba, rgba_float;
                 cv::cvtColor(image, rgba, cv::COLOR_BGR2RGBA);
                 rgba.convertTo(rgba_float, CV_32FC4, 1.0/255.0);
                 rgba.release(); // Explicitly release intermediate
+                
+                if (has_mask && !mask.empty() && mask.rows == rgba_float.rows && mask.cols == rgba_float.cols) {
+                    for (int y = 0; y < rgba_float.rows; ++y) {
+                        const float* m_row = mask.ptr<float>(y);
+                        cv::Vec4f* dst_row = rgba_float.ptr<cv::Vec4f>(y);
+                        for (int x = 0; x < rgba_float.cols; ++x) {
+                            dst_row[x][3] = (m_row[x] > 0.5f) ? 0.0f : 1.0f;
+                        }
+                    }
+                }
                 
                 cudaChannelFormatDesc image_desc = cudaCreateChannelDesc<float4>();
                 err = cudaMallocArray(&tex.image_array, &image_desc, cam.width, cam.height);
@@ -1721,12 +1747,13 @@ __global__ void CorrectedChunkBatchKernel(
     int* widths,
     int* heights,
     PointList* output_points,
-    int* valid_flags,
+    unsigned int* d_valid_count,
+    unsigned int max_output_points,
     int num_problems_in_chunk,
     int* image_to_camera_map,
     int* image_to_texture_map,
     int max_image_id,
-    float pole_exclusion_degrees = 10.0f
+    float pole_exclusion_degrees = 3.0f
 ) {
     int global_idx = blockIdx.x * blockDim.x + threadIdx.x;
     
@@ -1746,7 +1773,6 @@ __global__ void CorrectedChunkBatchKernel(
     int ref_image_id = ref_image_ids[problem_id];
     
     if (ref_image_id < 0 || ref_image_id > max_image_id) {
-        valid_flags[global_idx] = 0;
         return;
     }
     
@@ -1754,21 +1780,18 @@ __global__ void CorrectedChunkBatchKernel(
     int ref_tex_idx = image_to_texture_map[ref_image_id];
     
     if (ref_cam_idx < 0 || ref_tex_idx < 0 || ref_cam_idx >= num_cameras || ref_tex_idx >= num_textures) {
-        valid_flags[global_idx] = 0;
         return;
     }
     
     const Camera& ref_cam = cameras[ref_cam_idx];
     
     if (IsNearPole(ref_cam, c, r, pole_exclusion_degrees)) {
-        valid_flags[global_idx] = 0;
         return;
     }
     
     float ref_depth = tex2D<float>(depth_textures[ref_tex_idx], c + 0.5f, r + 0.5f);
     
     if (ref_depth <= 0.0f) {
-        valid_flags[global_idx] = 0;
         return;
     }
 
@@ -1779,23 +1802,30 @@ __global__ void CorrectedChunkBatchKernel(
     
     float4 ref_color = tex2D<float4>(image_textures[ref_tex_idx], c + 0.5f, r + 0.5f);
     
+    // Skip masked reference pixels (alpha channel packed with mask: 0.0 = masked, 1.0 = valid)
+    if (ref_color.w < 0.5f) {
+        return;
+    }
+    
     const float black_threshold = 0.01f;
     if (ref_color.x < black_threshold && 
         ref_color.y < black_threshold && 
         ref_color.z < black_threshold) {
-        valid_flags[global_idx] = 0;
         return;
     }
     
-    float3 point_sum = PointX;
-    float3 normal_sum = ref_normal;
-    float color_sum[3] = {
-        ref_color.z * 255.0f,
-        ref_color.y * 255.0f,
-        ref_color.x * 255.0f
-    };
+    float ref_cos_lat = 1.0f;
+    if (ref_cam.model == SPHERE) {
+        const float inv_height = __fdividef(1.0f, static_cast<float>(ref_cam.height));
+        const float ref_lat = -((static_cast<float>(r) - ref_cam.params[2]) * inv_height) * CUDART_PI_F;
+        ref_cos_lat = fabsf(cosf(ref_lat));
+    }
+    
+    float3 src_point_sum = make_float3(0.0f, 0.0f, 0.0f);
+    float3 src_normal_sum = make_float3(0.0f, 0.0f, 0.0f);
+    float src_color_sum[3] = {0.0f, 0.0f, 0.0f};
     int num_consistent = 1;
-    float confidence_sum = 1.0f;
+    float src_confidence_sum = 0.0f;
     
     int src_start = src_offsets[problem_id];
     int src_count = src_counts[problem_id];
@@ -1844,6 +1874,7 @@ __global__ void CorrectedChunkBatchKernel(
         if (ref_cam.model == SPHERE) {
             const float w = static_cast<float>(ref_cam.width);
             diff_x -= w * floorf((diff_x + w * 0.5f) * __fdividef(1.0f, w));
+            diff_x *= ref_cos_lat;
         }
         float reproj_error = hypotf(diff_x, r - reproj_point_in_ref.y);
         float relative_depth_diff = fabsf(proj_depth_in_src - src_depth) / src_depth;
@@ -1864,51 +1895,86 @@ __global__ void CorrectedChunkBatchKernel(
             GetAdaptiveDepthThreshold(ref_depth, ref_cam, 0.03f)
         );
         
-        float adaptive_normal_threshold = 0.3f;
+        float adaptive_normal_threshold = 0.45f;
         if (IsNearPole(ref_cam, c, r, 20.0f)) {
-            adaptive_normal_threshold = 0.45f;
+            adaptive_normal_threshold = 0.60f;
         }
         
         if (reproj_error < combined_threshold && 
             relative_depth_diff < adaptive_depth_threshold && 
             angle < adaptive_normal_threshold) {
             
+            float4 src_color = tex2D<float4>(image_textures[src_tex_idx], src_c + 0.5f, src_r + 0.5f);
+            if (src_color.w < 0.5f) {
+                continue;
+            }
+            
             float confidence = CalculateGeometricConfidence(
                 ref_cam, src_cam, PointX, c, r, src_c, src_r,
                 reproj_error, relative_depth_diff, angle
             );
 
-            point_sum.x += PointX_src.x * confidence;
-            point_sum.y += PointX_src.y * confidence;
-            point_sum.z += PointX_src.z * confidence;
+            src_point_sum.x += PointX_src.x * confidence;
+            src_point_sum.y += PointX_src.y * confidence;
+            src_point_sum.z += PointX_src.z * confidence;
 
-            normal_sum.x += src_normal.x * confidence;
-            normal_sum.y += src_normal.y * confidence;
-            normal_sum.z += src_normal.z * confidence;
+            src_normal_sum.x += src_normal.x * confidence;
+            src_normal_sum.y += src_normal.y * confidence;
+            src_normal_sum.z += src_normal.z * confidence;
             
-            float4 src_color = tex2D<float4>(image_textures[src_tex_idx], src_c + 0.5f, src_r + 0.5f);
-            color_sum[0] += src_color.z * 255.0f * confidence;
-            color_sum[1] += src_color.y * 255.0f * confidence;
-            color_sum[2] += src_color.x * 255.0f * confidence;
+            src_color_sum[0] += src_color.x * 255.0f * confidence;
+            src_color_sum[1] += src_color.y * 255.0f * confidence;
+            src_color_sum[2] += src_color.z * 255.0f * confidence;
 
-            confidence_sum += confidence;
+            src_confidence_sum += confidence;
             num_consistent++;
         }
     }
     
-    if (num_consistent >= 5) {
+    if (num_consistent >= 3) {
         PointList final_point;
         
+        // Weight reference view by the mean confidence of consistent source views
+        // so ref and source views contribute in balanced proportion rather than ref dominating 10-20x.
+        float3 point_sum;
+        float3 normal_sum;
+        float color_sum[3];
+        float total_weight;
+        if (src_confidence_sum > 1e-6f) {
+            float ref_weight = src_confidence_sum / static_cast<float>(num_consistent - 1);
+            total_weight = src_confidence_sum + ref_weight;
+            point_sum = make_float3(
+                src_point_sum.x + PointX.x * ref_weight,
+                src_point_sum.y + PointX.y * ref_weight,
+                src_point_sum.z + PointX.z * ref_weight
+            );
+            normal_sum = make_float3(
+                src_normal_sum.x + ref_normal.x * ref_weight,
+                src_normal_sum.y + ref_normal.y * ref_weight,
+                src_normal_sum.z + ref_normal.z * ref_weight
+            );
+            color_sum[0] = src_color_sum[0] + ref_color.x * 255.0f * ref_weight;
+            color_sum[1] = src_color_sum[1] + ref_color.y * 255.0f * ref_weight;
+            color_sum[2] = src_color_sum[2] + ref_color.z * 255.0f * ref_weight;
+        } else {
+            total_weight = 1.0f;
+            point_sum = PointX;
+            normal_sum = ref_normal;
+            color_sum[0] = ref_color.x * 255.0f;
+            color_sum[1] = ref_color.y * 255.0f;
+            color_sum[2] = ref_color.z * 255.0f;
+        }
+        
         final_point.coord = make_float3(
-            point_sum.x / confidence_sum,
-            point_sum.y / confidence_sum,
-            point_sum.z / confidence_sum
+            point_sum.x / total_weight,
+            point_sum.y / total_weight,
+            point_sum.z / total_weight
         );
         
         float3 avg_normal = make_float3(
-            normal_sum.x / confidence_sum,
-            normal_sum.y / confidence_sum,
-            normal_sum.z / confidence_sum
+            normal_sum.x / total_weight,
+            normal_sum.y / total_weight,
+            normal_sum.z / total_weight
         );
         float normal_length = hypotf(hypotf(avg_normal.x, avg_normal.y), avg_normal.z);
         if (normal_length > 0.0f) {
@@ -1919,15 +1985,15 @@ __global__ void CorrectedChunkBatchKernel(
         final_point.normal = avg_normal;
         
         final_point.color = make_float3(
-            color_sum[0] / confidence_sum,
-            color_sum[1] / confidence_sum,
-            color_sum[2] / confidence_sum
+            color_sum[0] / total_weight,
+            color_sum[1] / total_weight,
+            color_sum[2] / total_weight
         );
         
-        output_points[global_idx] = final_point;
-        valid_flags[global_idx] = 1;
-    } else {
-        valid_flags[global_idx] = 0;
+        unsigned int out_idx = atomicAdd(d_valid_count, 1u);
+        if (out_idx < max_output_points) {
+            output_points[out_idx] = final_point;
+        }
     }
 }
 
@@ -1972,6 +2038,13 @@ std::vector<std::vector<size_t>> createSmartChunks(const std::vector<Problem>& p
 // SECTION 13: MAIN FUSION FUNCTION
 // ============================================================================
 
+struct VoxelAccum {
+    double sx = 0.0, sy = 0.0, sz = 0.0;
+    double nx = 0.0, ny = 0.0, nz = 0.0;
+    double r = 0.0, g = 0.0, b = 0.0;
+    uint32_t count = 0;
+};
+
 void RunFusionCuda(const std::string &dense_folder,
                    const std::vector<Problem> &problems,
                    bool geom_consistency,
@@ -1979,6 +2052,63 @@ void RunFusionCuda(const std::string &dense_folder,
 {
     FusionLogger::info("Fusion", "Starting with " + std::to_string(problems.size()) + " problems...");
     MemoryMonitor::logUsage("Start");
+
+    // Parse optional direct streaming voxelization environment variables
+    float voxel_size = 0.0f;
+    if (const char* env_v = std::getenv("ACMMP_VOXEL_SIZE")) {
+        if (env_v[0] != '\0') {
+            char* endp = nullptr;
+            float val = std::strtof(env_v, &endp);
+            if (endp != env_v && std::isfinite(val) && val > 0.0f) {
+                voxel_size = val;
+            }
+        }
+    }
+    int voxel_min_obs = 2;
+    if (const char* env_m = std::getenv("ACMMP_VOXEL_MIN_OBS")) {
+        if (env_m[0] != '\0') {
+            char* endp = nullptr;
+            long val = std::strtol(env_m, &endp, 10);
+            if (endp != env_m && val >= 1) {
+                voxel_min_obs = static_cast<int>(val);
+            }
+        }
+    }
+    float y_min = -1e9f;
+    bool has_y_min = false;
+    if (const char* env_ymin = std::getenv("ACMMP_Y_MIN")) {
+        if (env_ymin[0] != '\0') {
+            char* endp = nullptr;
+            float val = std::strtof(env_ymin, &endp);
+            if (endp != env_ymin && std::isfinite(val)) {
+                y_min = val;
+                has_y_min = true;
+            }
+        }
+    }
+    float y_max = 1e9f;
+    bool has_y_max = false;
+    if (const char* env_ymax = std::getenv("ACMMP_Y_MAX")) {
+        if (env_ymax[0] != '\0') {
+            char* endp = nullptr;
+            float val = std::strtof(env_ymax, &endp);
+            if (endp != env_ymax && std::isfinite(val)) {
+                y_max = val;
+                has_y_max = true;
+            }
+        }
+    }
+    const bool direct_voxel = (voxel_size > 0.0f);
+    if (direct_voxel) {
+        std::ostringstream dv_cfg;
+        dv_cfg << "Direct streaming voxelization enabled (voxel=" << voxel_size
+               << " m, min_obs=" << voxel_min_obs;
+        if (has_y_min || has_y_max) {
+            dv_cfg << ", y_bounds=[" << y_min << ", " << y_max << "]";
+        }
+        dv_cfg << ")";
+        FusionLogger::info("Fusion", dv_cfg.str());
+    }
     
     FailureTracker tracker;
     
@@ -2023,10 +2153,12 @@ void RunFusionCuda(const std::string &dense_folder,
 
     auto chunks = createSmartChunks(problems, max_images_per_chunk);
     
+    size_t est_max_chunk_images = 0;
     for (const auto& chunk : chunks) {
         est_max_problems = std::max(est_max_problems, chunk.size());
         size_t chunk_src_images = 0;
         size_t chunk_pixels = 0;
+        std::unordered_set<int> chunk_unique_images;
         
         for (size_t prob_idx : chunk) {
             if (prob_idx >= problems.size()) continue;
@@ -2034,19 +2166,25 @@ void RunFusionCuda(const std::string &dense_folder,
             const Problem& problem = problems[prob_idx];
             chunk_src_images += problem.src_image_ids.size();
             chunk_pixels += static_cast<size_t>(problem.cur_image_size) * (problem.cur_image_size / 2);
+            chunk_unique_images.insert(problem.ref_image_id);
+            for (int src_id : problem.src_image_ids) {
+                chunk_unique_images.insert(src_id);
+            }
         }
         
         est_max_src_images = std::max(est_max_src_images, chunk_src_images);
         est_max_pixels = std::max(est_max_pixels, chunk_pixels);
+        est_max_chunk_images = std::max(est_max_chunk_images, chunk_unique_images.size());
     }
+    est_max_textures = std::max(est_max_textures, est_max_chunk_images);
     
     FusionLogger::info("Fusion", "Created " + std::to_string(chunks.size()) + " chunks");
     FusionLogger::info("Fusion", "Estimated max: " + std::to_string(est_max_textures) + " textures, " 
                       + std::to_string(est_max_problems) + " problems, " 
                       + std::to_string(est_max_pixels) + " pixels");
     
-    // REDUCED cache size from 200 to 50
-    OptimizedDataLoader loader(dense_folder, geom_consistency, 50);
+    size_t cache_size = std::max<size_t>(50, std::max(max_images_per_chunk, est_max_chunk_images) + 10);
+    OptimizedDataLoader loader(dense_folder, geom_consistency, cache_size);
     loader.setFailureTracker(&tracker);
     
     OptimizedTextureManager texture_manager;
@@ -2057,14 +2195,22 @@ void RunFusionCuda(const std::string &dense_folder,
     
     CudaMemoryGuard<Camera> cameras_cuda_guard("cameras");
     CudaMemoryGuard<int> camera_image_ids_cuda_guard("camera_ids");
+    CudaMemoryGuard<unsigned int> valid_count_cuda_guard("valid_count");
     
-    // Initialize streaming point writer
+    // Initialize streaming point writer (legacy raw mode) or direct voxel accumulator
     std::unique_ptr<StreamingPointWriter> point_writer;
+    std::unordered_map<uint64_t, VoxelAccum> voxel_map;
+    size_t total_raw_points = 0;
     
     try {
-        point_writer.reset(new StreamingPointWriter(dense_folder));
+        if (direct_voxel) {
+            voxel_map.reserve(6000000);
+        } else {
+            point_writer.reset(new StreamingPointWriter(dense_folder));
+        }
         
         gpu_buffers.allocateBuffers(est_max_textures, est_max_problems, est_max_src_images, est_max_pixels);
+        valid_count_cuda_guard.alloc(1);
         
         std::unordered_set<int> all_image_ids;
         for (const auto& problem : problems) {
@@ -2236,11 +2382,6 @@ void RunFusionCuda(const std::string &dense_folder,
                     continue;
                 }
                 
-                ref_image_ids.push_back(problem.ref_image_id);
-                widths.push_back(ref_cam.width);
-                heights.push_back(ref_cam.height);
-                problem_offsets.push_back(total_pixels);
-                
                 size_t problem_pixels;
                 if (!safe_multiply(static_cast<size_t>(ref_cam.width), 
                                    static_cast<size_t>(ref_cam.height), problem_pixels)) {
@@ -2249,6 +2390,11 @@ void RunFusionCuda(const std::string &dense_folder,
                     skipped_problems++;
                     continue;
                 }
+                
+                ref_image_ids.push_back(problem.ref_image_id);
+                widths.push_back(ref_cam.width);
+                heights.push_back(ref_cam.height);
+                problem_offsets.push_back(total_pixels);
                 total_pixels += problem_pixels;
                 
                 src_offsets.push_back(src_offset);
@@ -2296,7 +2442,7 @@ void RunFusionCuda(const std::string &dense_folder,
             auto widths_cuda = gpu_buffers.getWidthsBuffer(widths.size());
             auto heights_cuda = gpu_buffers.getHeightsBuffer(heights.size());
             auto output_points_cuda = gpu_buffers.getOutputPointsBuffer(total_pixels);
-            auto valid_flags_cuda = gpu_buffers.getValidFlagsBuffer(total_pixels);
+            unsigned int* d_valid_count = valid_count_cuda_guard.get();
             
             {
                 CudaStreamGuard copy_stream;
@@ -2340,7 +2486,7 @@ void RunFusionCuda(const std::string &dense_folder,
                 CUDA_SAFE_CALL(cudaMemcpyAsync(heights_cuda, heights.data(), 
                                               heights.size() * sizeof(int), 
                                               cudaMemcpyHostToDevice, copy_stream.get()));
-                CUDA_SAFE_CALL(cudaMemsetAsync(valid_flags_cuda, 0, total_pixels * sizeof(int), copy_stream.get()));
+                CUDA_SAFE_CALL(cudaMemsetAsync(d_valid_count, 0, sizeof(unsigned int), copy_stream.get()));
                 
                 copy_stream.synchronize();
             }
@@ -2350,7 +2496,7 @@ void RunFusionCuda(const std::string &dense_folder,
             
             auto chunk_start = std::chrono::high_resolution_clock::now();
             
-            float pole_exclusion_degrees = 10.0f;
+            float pole_exclusion_degrees = 3.0f;
             
             CorrectedChunkBatchKernel<<<grid_size, block_size>>>(
                 depth_textures_cuda,
@@ -2369,8 +2515,9 @@ void RunFusionCuda(const std::string &dense_folder,
                 widths_cuda,
                 heights_cuda,
                 output_points_cuda,
-                valid_flags_cuda,
-                (int)chunk.size(),
+                d_valid_count,
+                static_cast<unsigned int>(total_pixels),
+                (int)ref_image_ids.size(),
                 lookup_tables.d_image_to_camera_map,
                 lookup_tables.d_image_to_texture_map,
                 lookup_tables.max_image_id,
@@ -2396,26 +2543,69 @@ void RunFusionCuda(const std::string &dense_folder,
             auto chunk_end = std::chrono::high_resolution_clock::now();
             auto chunk_duration = std::chrono::duration_cast<std::chrono::milliseconds>(chunk_end - chunk_start);
             
-            // Copy results and stream to disk immediately
-            std::vector<PointList> chunk_points(total_pixels);
-            std::vector<int> valid_flags_host(total_pixels);
-            
-            CUDA_SAFE_CALL(cudaMemcpy(chunk_points.data(), output_points_cuda, 
-                                      total_pixels * sizeof(PointList), cudaMemcpyDeviceToHost));
-            CUDA_SAFE_CALL(cudaMemcpy(valid_flags_host.data(), valid_flags_cuda, 
-                                      total_pixels * sizeof(int), cudaMemcpyDeviceToHost));
-            
-            // Stream points to disk instead of accumulating in memory
-            size_t chunk_valid_count = 0;
-            for (int i = 0; i < total_pixels; ++i) {
-                if (valid_flags_host[i]) chunk_valid_count++;
+            // Copy only the compacted valid points from GPU to CPU
+            unsigned int h_valid_count = 0;
+            CUDA_SAFE_CALL(cudaMemcpy(&h_valid_count, d_valid_count,
+                                      sizeof(unsigned int), cudaMemcpyDeviceToHost));
+            if (h_valid_count > static_cast<unsigned int>(total_pixels)) {
+                FusionLogger::warning("Chunk", "  Compacted valid count (" + std::to_string(h_valid_count) +
+                    ") exceeded chunk pixel bound (" + std::to_string(total_pixels) + "), clamping");
+                h_valid_count = static_cast<unsigned int>(total_pixels);
             }
             
-            point_writer->writePoints(chunk_points, valid_flags_host);
+            std::vector<PointList> h_points;
+            if (h_valid_count > 0) {
+                h_points.resize(h_valid_count);
+                CUDA_SAFE_CALL(cudaMemcpy(h_points.data(), output_points_cuda,
+                                          static_cast<size_t>(h_valid_count) * sizeof(PointList),
+                                          cudaMemcpyDeviceToHost));
+            }
             
-            // CRITICAL: Force deallocation of chunk vectors
-            std::vector<PointList>().swap(chunk_points);
-            std::vector<int>().swap(valid_flags_host);
+            size_t chunk_valid_count = static_cast<size_t>(h_valid_count);
+            total_raw_points += chunk_valid_count;
+            
+            if (direct_voxel) {
+                const double v_size = static_cast<double>(voxel_size);
+                for (unsigned int i = 0; i < h_valid_count; ++i) {
+                    const PointList& p = h_points[i];
+                    if (!std::isfinite(p.coord.x) || !std::isfinite(p.coord.y) || !std::isfinite(p.coord.z)) {
+                        continue;
+                    }
+                    if (p.coord.y < y_min || p.coord.y > y_max) {
+                        continue;
+                    }
+                    const int64_t vx = static_cast<int64_t>(std::floor(static_cast<double>(p.coord.x) / v_size)) + 1048576LL;
+                    const int64_t vy = static_cast<int64_t>(std::floor(static_cast<double>(p.coord.y) / v_size)) + 1048576LL;
+                    const int64_t vz = static_cast<int64_t>(std::floor(static_cast<double>(p.coord.z) / v_size)) + 1048576LL;
+                    if (vx < 0 || vx >= 2097152LL || vy < 0 || vy >= 2097152LL || vz < 0 || vz >= 2097152LL) {
+                        continue;
+                    }
+                    const uint64_t key =
+                        (static_cast<uint64_t>(vx & 0x1FFFFFULL) << 42) |
+                        (static_cast<uint64_t>(vy & 0x1FFFFFULL) << 21) |
+                        static_cast<uint64_t>(vz & 0x1FFFFFULL);
+                    VoxelAccum& acc = voxel_map[key];
+                    acc.sx += static_cast<double>(p.coord.x);
+                    acc.sy += static_cast<double>(p.coord.y);
+                    acc.sz += static_cast<double>(p.coord.z);
+                    if (std::isfinite(p.normal.x) && std::isfinite(p.normal.y) && std::isfinite(p.normal.z)) {
+                        acc.nx += static_cast<double>(p.normal.x);
+                        acc.ny += static_cast<double>(p.normal.y);
+                        acc.nz += static_cast<double>(p.normal.z);
+                    }
+                    if (std::isfinite(p.color.x) && std::isfinite(p.color.y) && std::isfinite(p.color.z)) {
+                        acc.r += static_cast<double>(p.color.x);
+                        acc.g += static_cast<double>(p.color.y);
+                        acc.b += static_cast<double>(p.color.z);
+                    }
+                    acc.count += 1u;
+                }
+            } else {
+                point_writer->writeCompactedPoints(h_points.data(), chunk_valid_count);
+            }
+            
+            // CRITICAL: Force deallocation of chunk vector
+            std::vector<PointList>().swap(h_points);
             
             float valid_ratio = (float)chunk_valid_count / total_pixels * 100.0f;
             
@@ -2433,13 +2623,111 @@ void RunFusionCuda(const std::string &dense_folder,
         auto total_end = std::chrono::high_resolution_clock::now();
         auto total_duration = std::chrono::duration_cast<std::chrono::seconds>(total_end - total_start);
         
-        size_t total_points = point_writer->getPointCount();
-        FusionLogger::info("Fusion", "Generated " + std::to_string(total_points) + 
-                          " points total in " + std::to_string(total_duration.count()) + " seconds");
-        
         // Finalize output
         std::string output_path = dense_folder + "/ACMMP/ACMM_model.ply";
-        point_writer->finalize(output_path);
+        if (direct_voxel) {
+            auto write_start = std::chrono::high_resolution_clock::now();
+            const uint32_t min_obs_u = static_cast<uint32_t>(voxel_min_obs);
+            size_t n_vox = 0;
+            for (const auto& kv : voxel_map) {
+                if (kv.second.count >= min_obs_u) {
+                    ++n_vox;
+                }
+            }
+
+            std::ofstream ply_file(output_path, std::ios::binary | std::ios::trunc);
+            if (!ply_file.is_open()) {
+                throw std::runtime_error("Failed to open output PLY file: " + output_path);
+            }
+
+            ply_file << "ply\n";
+            ply_file << "format binary_little_endian 1.0\n";
+            ply_file << "element vertex " << n_vox << "\n";
+            ply_file << "property float x\n";
+            ply_file << "property float y\n";
+            ply_file << "property float z\n";
+            ply_file << "property float nx\n";
+            ply_file << "property float ny\n";
+            ply_file << "property float nz\n";
+            ply_file << "property uchar red\n";
+            ply_file << "property uchar green\n";
+            ply_file << "property uchar blue\n";
+            ply_file << "end_header\n";
+
+            const size_t kRecordBytes = 6 * sizeof(float) + 3 * sizeof(unsigned char);
+            const size_t kFlushRecords = 131072;
+            std::vector<char> out_buf;
+            out_buf.reserve(kFlushRecords * kRecordBytes);
+
+            for (const auto& kv : voxel_map) {
+                const VoxelAccum& acc = kv.second;
+                if (acc.count < min_obs_u) {
+                    continue;
+                }
+
+                const double inv_cnt = 1.0 / static_cast<double>(acc.count);
+                float vals[6];
+                vals[0] = static_cast<float>(acc.sx * inv_cnt);
+                vals[1] = static_cast<float>(acc.sy * inv_cnt);
+                vals[2] = static_cast<float>(acc.sz * inv_cnt);
+
+                const double nlen = std::sqrt(acc.nx * acc.nx + acc.ny * acc.ny + acc.nz * acc.nz);
+                if (nlen >= 1e-8) {
+                    vals[3] = static_cast<float>(acc.nx / nlen);
+                    vals[4] = static_cast<float>(acc.ny / nlen);
+                    vals[5] = static_cast<float>(acc.nz / nlen);
+                } else {
+                    vals[3] = 0.0f;
+                    vals[4] = 0.0f;
+                    vals[5] = 0.0f;
+                }
+
+                auto clamp_u8 = [](double v) -> unsigned char {
+                    long rv = std::lround(v);
+                    if (rv < 0) return static_cast<unsigned char>(0);
+                    if (rv > 255) return static_cast<unsigned char>(255);
+                    return static_cast<unsigned char>(rv);
+                };
+                unsigned char rgb[3];
+                rgb[0] = clamp_u8(acc.r * inv_cnt);
+                rgb[1] = clamp_u8(acc.g * inv_cnt);
+                rgb[2] = clamp_u8(acc.b * inv_cnt);
+
+                const size_t offset = out_buf.size();
+                out_buf.resize(offset + kRecordBytes);
+                std::memcpy(out_buf.data() + offset, vals, 6 * sizeof(float));
+                std::memcpy(out_buf.data() + offset + 6 * sizeof(float), rgb, 3 * sizeof(unsigned char));
+
+                if (out_buf.size() >= kFlushRecords * kRecordBytes) {
+                    ply_file.write(out_buf.data(), static_cast<std::streamsize>(out_buf.size()));
+                    out_buf.clear();
+                }
+            }
+            if (!out_buf.empty()) {
+                ply_file.write(out_buf.data(), static_cast<std::streamsize>(out_buf.size()));
+                out_buf.clear();
+            }
+            ply_file.close();
+
+            auto write_end = std::chrono::high_resolution_clock::now();
+            double total_sec = std::chrono::duration<double>(write_end - total_start).count();
+            double write_sec = std::chrono::duration<double>(write_end - write_start).count();
+            std::ostringstream dv_log;
+            dv_log << "[Fusion][DirectVoxel] Compacted " << total_raw_points
+                   << " raw points -> " << n_vox << " clean voxels (voxel=" << voxel_size
+                   << " m, min_obs=" << voxel_min_obs << ") written directly to " << output_path
+                   << " in " << std::fixed << std::setprecision(2) << total_sec
+                   << " s (write " << write_sec << " s)";
+            std::cout << dv_log.str() << std::endl;
+            FusionLogger::info("Fusion", "Generated " + std::to_string(total_raw_points) +
+                              " raw points -> " + std::to_string(n_vox) + " voxels in " +
+                              std::to_string(total_duration.count()) + " seconds");
+        } else {
+            size_t total_points = point_writer->getPointCount();
+            FusionLogger::info("Fusion", "Generated " + std::to_string(total_points) + 
+                              " points total in " + std::to_string(total_duration.count()) + " seconds");
+            point_writer->finalize(output_path);
+        }
         
         FusionLogger::info("Fusion", "Output written to: " + output_path);
         FusionLogger::info("Fusion", "Final cache size: " + std::to_string(loader.getCacheSize()) + " images");

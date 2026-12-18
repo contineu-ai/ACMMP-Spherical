@@ -12,6 +12,9 @@
 #include <fstream>
 #include <sstream>
 #include <iomanip>
+#include <cmath>
+#include <set>
+#include <tuple>
 
 // Forward declarations for GPU kernels defined in ACMMP.cu
 __global__ void ExtractSupportPointsKernel(
@@ -687,51 +690,217 @@ void BatchACMMP::processProblemOnStream(int problem_idx, ProblemGPUResources* re
                 const int grid_w = (width + block_size - 1) / block_size;
                 const int grid_h = (height + block_size - 1) / block_size;
                 const int num_grid_pts = grid_w * grid_h;
-                const int max_tris = num_grid_pts * 2;
+                // Check if external BIM planar prior file exists (float4[H*W]: nx, ny, nz, w in camera frame)
+                std::stringstream bim_prior_path;
+                bim_prior_path << dense_folder << "/bim_priors/" << std::setw(8) << std::setfill('0') << problem.ref_image_id << ".bin";
+                std::ifstream bim_file(bim_prior_path.str(), std::ios::binary | std::ios::ate);
+                const size_t num_dst_pixels = static_cast<size_t>(width) * static_cast<size_t>(height);
+                const size_t expected_bytes = num_dst_pixels * sizeof(float4);
+                bool loaded_bim_prior = false;
+                bool downsampled_bim_prior = false;
+                int bim_src_w = width;
+                int bim_src_h = height;
+                size_t valid_count = 0;
+                size_t flipped_count = 0;
 
-                // Step 1: Extract grid-ordered support points (GPU)
-                {
-                    dim3 eg_block(16, 16);
-                    dim3 eg_grid((grid_w + eg_block.x - 1) / eg_block.x,
-                                 (grid_h + eg_block.y - 1) / eg_block.y);
-                    ExtractGridSupportPointsKernel<<<eg_grid, eg_block, 0, stream>>>(
-                        resources->plane_hypotheses_cuda, resources->costs_cuda,
-                        width, height, block_size,
-                        resources->support_points_cuda, grid_w, grid_h);
+                if (bim_file.is_open()) {
+                    const std::streampos file_pos = bim_file.tellg();
+                    const size_t file_size = (file_pos > 0) ? static_cast<size_t>(file_pos) : 0;
+                    std::vector<float4> bim_planes(num_dst_pixels);
+                    bool read_ok = false;
+
+                    if (file_size == expected_bytes && expected_bytes > 0) {
+                        // Native resolution match
+                        bim_file.seekg(0, std::ios::beg);
+                        if (bim_file.read(reinterpret_cast<char*>(bim_planes.data()), expected_bytes)) {
+                            read_ok = true;
+                        }
+                    } else if (file_size > 0 && (file_size % sizeof(float4) == 0)) {
+                        // Multi-scale fallback: infer (src_w, src_h) and nearest-neighbor downsample
+                        const size_t num_src_pixels = file_size / sizeof(float4);
+                        int inferred_h = static_cast<int>(std::llround(
+                            std::sqrt(static_cast<double>(num_src_pixels) * static_cast<double>(height) / static_cast<double>(width))));
+                        int inferred_w = (inferred_h > 0) ? static_cast<int>(num_src_pixels / static_cast<size_t>(inferred_h)) : 0;
+                        if (inferred_h <= 0 || inferred_w <= 0 ||
+                            static_cast<size_t>(inferred_w) * static_cast<size_t>(inferred_h) != num_src_pixels) {
+                            // Fallback to 2:1 equirectangular aspect ratio
+                            inferred_h = static_cast<int>(std::llround(std::sqrt(static_cast<double>(num_src_pixels) * 0.5)));
+                            inferred_w = (inferred_h > 0) ? static_cast<int>(num_src_pixels / static_cast<size_t>(inferred_h)) : 0;
+                        }
+
+                        if (inferred_w > 0 && inferred_h > 0 &&
+                            static_cast<size_t>(inferred_w) * static_cast<size_t>(inferred_h) == num_src_pixels) {
+                            std::vector<float4> src_planes(num_src_pixels);
+                            bim_file.seekg(0, std::ios::beg);
+                            if (bim_file.read(reinterpret_cast<char*>(src_planes.data()), file_size)) {
+                                bim_src_w = inferred_w;
+                                bim_src_h = inferred_h;
+                                for (int y = 0; y < height; ++y) {
+                                    const int sy = std::min(bim_src_h - 1, static_cast<int>((y + 0.5f) * bim_src_h / height));
+                                    const size_t src_row = static_cast<size_t>(sy) * static_cast<size_t>(bim_src_w);
+                                    const size_t dst_row = static_cast<size_t>(y) * static_cast<size_t>(width);
+                                    for (int x = 0; x < width; ++x) {
+                                        const int sx = std::min(bim_src_w - 1, static_cast<int>((x + 0.5f) * bim_src_w / width));
+                                        bim_planes[dst_row + x] = src_planes[src_row + sx];
+                                    }
+                                }
+                                read_ok = true;
+                                downsampled_bim_prior = true;
+                            }
+                        }
+                    }
+
+                    if (read_ok) {
+                        std::vector<unsigned int> bim_masks(num_dst_pixels, 0);
+
+                        // Equirectangular principal point scaled to current resolution
+                        float cx = 0.5f * static_cast<float>(width);
+                        float cy = 0.5f * static_cast<float>(height);
+                        auto ref_entry = image_cache_->get(problem.ref_image_id);
+                        if (ref_entry && ref_entry->camera.width > 0 && ref_entry->camera.height > 0) {
+                            cx = ref_entry->camera.params[1] * (static_cast<float>(width) / static_cast<float>(ref_entry->camera.width));
+                            cy = ref_entry->camera.params[2] * (static_cast<float>(height) / static_cast<float>(ref_entry->camera.height));
+                        }
+
+                        constexpr float kPi = 3.14159265358979323846f;
+                        const float inv_w = 1.0f / static_cast<float>(width);
+                        const float inv_h = 1.0f / static_cast<float>(height);
+                        std::vector<float> sin_lon_lut(width), cos_lon_lut(width);
+                        for (int x = 0; x < width; ++x) {
+                            const float lon = (static_cast<float>(x) - cx) * inv_w * (2.0f * kPi);
+                            sin_lon_lut[x] = std::sin(lon);
+                            cos_lon_lut[x] = std::cos(lon);
+                        }
+
+                        for (int y = 0; y < height; ++y) {
+                            const float lat = -(static_cast<float>(y) - cy) * inv_h * kPi;
+                            const float sin_lat = std::sin(lat);
+                            const float cos_lat = std::cos(lat);
+                            const size_t row_off = static_cast<size_t>(y) * static_cast<size_t>(width);
+
+                            for (int x = 0; x < width; ++x) {
+                                const size_t pi = row_off + static_cast<size_t>(x);
+                                float4 p = bim_planes[pi];
+                                bool valid = std::isfinite(p.x) && std::isfinite(p.y) &&
+                                             std::isfinite(p.z) && std::isfinite(p.w);
+                                if (valid) {
+                                    const float n2 = p.x * p.x + p.y * p.y + p.z * p.z;
+                                    valid = (n2 > 0.5f) && (std::fabs(p.w) > 0.05f);
+                                    if (valid) {
+                                        const float dir_x = cos_lat * sin_lon_lut[x];
+                                        const float dir_y = -sin_lat;
+                                        const float dir_z = cos_lat * cos_lon_lut[x];
+                                        float ndotd = p.x * dir_x + p.y * dir_y + p.z * dir_z;
+                                        if (ndotd > 0.0f) {
+                                            p.x = -p.x;
+                                            p.y = -p.y;
+                                            p.z = -p.z;
+                                            p.w = -p.w;
+                                            ndotd = -ndotd;
+                                            ++flipped_count;
+                                        }
+                                        if (p.w > 0.05f && ndotd < -1e-6f) {
+                                            bim_planes[pi] = p;
+                                            bim_masks[pi] = 1;
+                                            ++valid_count;
+                                        } else {
+                                            valid = false;
+                                        }
+                                    }
+                                }
+                                if (!valid) {
+                                    bim_planes[pi] = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+                                    bim_masks[pi] = 0;
+                                }
+                            }
+                        }
+
+                        if (valid_count > 0) {
+                            CUDA_CHECK(cudaMemcpyAsync(resources->prior_planes_cuda, bim_planes.data(),
+                                                       expected_bytes, cudaMemcpyHostToDevice, stream));
+                            CUDA_CHECK(cudaMemcpyAsync(resources->plane_masks_cuda, bim_masks.data(),
+                                                       sizeof(unsigned int) * num_dst_pixels, cudaMemcpyHostToDevice, stream));
+                            CUDA_CHECK(cudaStreamSynchronize(stream));
+                            loaded_bim_prior = true;
+                        }
+                    }
                 }
 
-                // Step 2: Grid triangulation (GPU) — no D→H→D round-trip
-                CUDA_CHECK(cudaMemsetAsync(resources->num_support_points_cuda, 0, sizeof(int), stream));
+                // Compact once-per-scale logging of BIM prior status
                 {
-                    dim3 gt_block(16, 16);
-                    dim3 gt_grid((grid_w - 1 + gt_block.x - 1) / gt_block.x,
-                                 (grid_h - 1 + gt_block.y - 1) / gt_block.y);
-                    GridTriangulationKernel<<<gt_grid, gt_block, 0, stream>>>(
-                        resources->support_points_cuda, num_grid_pts,
-                        resources->costs_cuda, width, height, block_size,
-                        resources->triangle_vertices_cuda, resources->num_support_points_cuda, max_tris);
+                    static std::mutex bim_log_mutex;
+                    static std::set<std::tuple<int, int, int>> bim_logged_scales;
+                    const int mode = loaded_bim_prior ? (downsampled_bim_prior ? 1 : 0) : 2;
+                    std::lock_guard<std::mutex> lk(bim_log_mutex);
+                    if (bim_logged_scales.insert(std::make_tuple(width, height, mode)).second) {
+                        const double valid_pct = (num_dst_pixels > 0)
+                            ? (100.0 * static_cast<double>(valid_count) / static_cast<double>(num_dst_pixels))
+                            : 0.0;
+                        if (mode == 0) {
+                            std::cout << "[BIM Prior] Loaded native " << width << "x" << height
+                                      << " prior (ref " << problem.ref_image_id
+                                      << ", valid=" << std::fixed << std::setprecision(1) << valid_pct
+                                      << "%, flipped=" << flipped_count << ")" << std::endl;
+                        } else if (mode == 1) {
+                            std::cout << "[BIM Prior] Downsampled " << bim_src_w << "x" << bim_src_h
+                                      << " -> " << width << "x" << height
+                                      << " prior via nearest-neighbor (ref " << problem.ref_image_id
+                                      << ", valid=" << std::fixed << std::setprecision(1) << valid_pct
+                                      << "%, flipped=" << flipped_count << ")" << std::endl;
+                        } else {
+                            std::cout << "[BIM Prior] No valid BIM prior for " << width << "x" << height
+                                      << " (ref " << problem.ref_image_id
+                                      << "); falling back to GPU grid triangulation" << std::endl;
+                        }
+                    }
                 }
 
-                // Steps 3-5: Rasterize + compute priors without host sync
-                // Launch with max_tris upper bound; kernel reads actual count from device ptr
-                CUDA_CHECK(cudaMemsetAsync(resources->plane_masks_cuda, 0,
-                                           sizeof(unsigned int) * width * height, stream));
-                RasterizeTrianglesKernel<<<(max_tris + 255) / 256, 256, 0, stream>>>(
-                    resources->triangle_vertices_cuda, resources->num_support_points_cuda,
-                    max_tris, resources->plane_masks_cuda, width, height);
+                if (!loaded_bim_prior) {
+                    const int max_tris = num_grid_pts * 2;
 
-                // Compute prior planes from triangulated depths (GPU)
-                float dmin = acmmp.GetMinDepth();
-                float dmax = acmmp.GetMaxDepth();
-                {
-                    dim3 pp_block(16, 16);
-                    dim3 pp_grid((width + pp_block.x - 1) / pp_block.x,
-                                 (height + pp_block.y - 1) / pp_block.y);
-                    ComputePriorPlanesKernel<<<pp_grid, pp_block, 0, stream>>>(
-                        resources->plane_hypotheses_cuda, resources->cameras_cuda,
-                        resources->triangle_vertices_cuda, resources->plane_masks_cuda,
-                        resources->prior_planes_cuda,
-                        dmin, dmax, width, height);
+                    // Step 1: Extract grid-ordered support points (GPU)
+                    {
+                        dim3 eg_block(16, 16);
+                        dim3 eg_grid((grid_w + eg_block.x - 1) / eg_block.x,
+                                     (grid_h + eg_block.y - 1) / eg_block.y);
+                        ExtractGridSupportPointsKernel<<<eg_grid, eg_block, 0, stream>>>(
+                            resources->plane_hypotheses_cuda, resources->costs_cuda,
+                            width, height, block_size,
+                            resources->support_points_cuda, grid_w, grid_h);
+                    }
+
+                    // Step 2: Grid triangulation (GPU) — no D→H→D round-trip
+                    CUDA_CHECK(cudaMemsetAsync(resources->num_support_points_cuda, 0, sizeof(int), stream));
+                    {
+                        dim3 gt_block(16, 16);
+                        dim3 gt_grid((grid_w - 1 + gt_block.x - 1) / gt_block.x,
+                                     (grid_h - 1 + gt_block.y - 1) / gt_block.y);
+                        GridTriangulationKernel<<<gt_grid, gt_block, 0, stream>>>(
+                            resources->support_points_cuda, num_grid_pts,
+                            resources->costs_cuda, width, height, block_size,
+                            resources->triangle_vertices_cuda, resources->num_support_points_cuda, max_tris);
+                    }
+
+                    // Steps 3-5: Rasterize + compute priors without host sync
+                    CUDA_CHECK(cudaMemsetAsync(resources->plane_masks_cuda, 0,
+                                               sizeof(unsigned int) * width * height, stream));
+                    RasterizeTrianglesKernel<<<(max_tris + 255) / 256, 256, 0, stream>>>(
+                        resources->triangle_vertices_cuda, resources->num_support_points_cuda,
+                        max_tris, resources->plane_masks_cuda, width, height);
+
+                    // Compute prior planes from triangulated depths (GPU)
+                    float dmin = acmmp.GetMinDepth();
+                    float dmax = acmmp.GetMaxDepth();
+                    {
+                        dim3 pp_block(16, 16);
+                        dim3 pp_grid((width + pp_block.x - 1) / pp_block.x,
+                                     (height + pp_block.y - 1) / pp_block.y);
+                        ComputePriorPlanesKernel<<<pp_grid, pp_block, 0, stream>>>(
+                            resources->plane_hypotheses_cuda, resources->cameras_cuda,
+                            resources->triangle_vertices_cuda, resources->plane_masks_cuda,
+                            resources->prior_planes_cuda,
+                            dmin, dmax, width, height);
+                    }
                 }
 
                 // ═══ PASS 2: prior-assisted PatchMatch (3 iters with prior guidance) ═══
@@ -796,10 +965,23 @@ void BatchACMMP::writeProblemToDisk(CompletedResult&& result) {
     
     // Use compressed format (.cdmb) instead of raw (.dmb)
     // This reduces file sizes by ~75-90%
-    std::string depth_suffix = result.geom_consistency ? "/depths_geom.cdmb" : "/depths.cdmb";
+    // During MULTI_GEOM, write generation-separated *_next.cdmb files so concurrent
+    // GPU workers reading source views' depths_geom.cdmb never race with disk writers.
+    std::string depth_suffix;
+    std::string normal_suffix;
+    std::string cost_suffix;
+    if (result.geom_consistency && multi_geometry) {
+        depth_suffix  = "/depths_geom_next.cdmb";
+        normal_suffix = "/normals_next.cdmb";
+        cost_suffix   = "/costs_next.cdmb";
+    } else {
+        depth_suffix  = result.geom_consistency ? "/depths_geom.cdmb" : "/depths.cdmb";
+        normal_suffix = "/normals.cdmb";
+        cost_suffix   = "/costs.cdmb";
+    }
     std::string depth_path = result_folder + depth_suffix;
-    std::string normal_path = result_folder + "/normals.cdmb";
-    std::string cost_path = result_folder + "/costs.cdmb";
+    std::string normal_path = result_folder + normal_suffix;
+    std::string cost_path = result_folder + cost_suffix;
     
     // Write compressed files
     CompressedDMB::writeDepthCompressed(depth_path, result.depths);

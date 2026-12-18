@@ -6,12 +6,53 @@
 #include <omp.h>
 #include <atomic>   // Add this for atomic operations
 #include "BatchACMMP.h"
-#include <cstring>  // For strcmp
+#include <cstring>  // For strcmp, strerror
+#include <cstdio>   // For std::rename
+#include <cerrno>   // For errno
+#include <utility>  // For std::pair
 
 void makeDir(const std::string& path) {
     if (mkdir(path.c_str(), 0777) && errno != EEXIST) {
         std::cerr << "Error creating directory: " << path << std::endl;
     }
+}
+
+static void PromoteMultiGeomOutputs(const std::string &dense_folder,
+                                    const std::vector<Problem> &problems) {
+    size_t promoted = 0;
+    size_t failed = 0;
+    for (const auto &problem : problems) {
+        std::stringstream result_path;
+        result_path << dense_folder << "/ACMMP/2333_" << std::setw(8)
+                    << std::setfill('0') << problem.ref_image_id;
+        const std::string result_folder = result_path.str();
+
+        const std::pair<std::string, std::string> renames[3] = {
+            {result_folder + "/depths_geom_next.cdmb", result_folder + "/depths_geom.cdmb"},
+            {result_folder + "/normals_next.cdmb",     result_folder + "/normals.cdmb"},
+            {result_folder + "/costs_next.cdmb",       result_folder + "/costs.cdmb"}
+        };
+
+        bool ok = true;
+        for (const auto &p : renames) {
+            if (std::rename(p.first.c_str(), p.second.c_str()) != 0) {
+                std::cerr << "[MULTI_GEOM] ERROR: Failed to promote " << p.first
+                          << " -> " << p.second << ": " << std::strerror(errno) << std::endl;
+                ok = false;
+            }
+        }
+        if (ok) {
+            ++promoted;
+        } else {
+            ++failed;
+        }
+    }
+    std::cout << "[MULTI_GEOM] Atomically promoted " << promoted << "/" << problems.size()
+              << " views (*_next.cdmb -> *.cdmb)";
+    if (failed > 0) {
+        std::cout << " (FAILED: " << failed << ")";
+    }
+    std::cout << std::endl;
 }
 
 void printUsage(const char* program_name) {
@@ -298,13 +339,19 @@ if (planar_prior) {
     std::cout << "  [timing] Planar-prior TOTAL: " << ms(T_block_start, T_block_end) << " ms\n";
 }
 
-    std::string suffix = "/depths.dmb";
-    if (geom_consistency) {
-        suffix = "/depths_geom.dmb";
+    std::string depth_path;
+    std::string normal_path;
+    std::string cost_path;
+    if (geom_consistency && multi_geometrty) {
+        depth_path  = result_folder + "/depths_geom_next.cdmb";
+        normal_path = result_folder + "/normals_next.cdmb";
+        cost_path   = result_folder + "/costs_next.cdmb";
+    } else {
+        std::string suffix = geom_consistency ? "/depths_geom.dmb" : "/depths.dmb";
+        depth_path  = result_folder + suffix;
+        normal_path = result_folder + "/normals.dmb";
+        cost_path   = result_folder + "/costs.dmb";
     }
-    std::string depth_path = result_folder + suffix;
-    std::string normal_path = result_folder + "/normals.dmb";
-    std::string cost_path = result_folder + "/costs.dmb";
     writeDepthDmb(depth_path, depths);
     writeNormalDmb(normal_path, normals);
     writeDepthDmb(cost_path, costs);
@@ -329,6 +376,10 @@ void ProcessProblemsSequential(const std::string &dense_folder,
     
     for (size_t i = 0; i < problems.size(); ++i) {
         ProcessProblem(dense_folder, problems, i, geom_consistency, planar_prior, hierarchy, multi_geometry);
+    }
+
+    if (geom_consistency && multi_geometry) {
+        PromoteMultiGeomOutputs(dense_folder, problems);
     }
     
     auto end_time = std::chrono::high_resolution_clock::now();
@@ -487,12 +538,16 @@ void InitializeLUTsForAllResolutions(const std::string &dense_folder,
 
 int ComputeMultiScaleSettings(const std::string &dense_folder, std::vector<Problem> &problems)
 {
-    int max_num_downscale = 2;
+    constexpr int kMaxDownscaleCap = 2;
+    int max_num_downscale = 0;
     int size_bound = 800;
     PatchMatchParams pmp;
     std::string image_folder = dense_folder + std::string("/images");
 
     size_t num_images = problems.size();
+    int first_cols = 0;
+    int first_rows = 0;
+    int first_max_size = 0;
 
     for (size_t i = 0; i < num_images; ++i) {
         std::stringstream image_path;
@@ -508,8 +563,14 @@ int ComputeMultiScaleSettings(const std::string &dense_folder, std::vector<Probl
         }
         problems[i].max_image_size = max_size;
 
+        if (i == 0) {
+            first_cols = cols;
+            first_rows = rows;
+            first_max_size = max_size;
+        }
+
         int k = 0;
-        while (max_size > size_bound) {
+        while (max_size > size_bound && k < kMaxDownscaleCap) {
             max_size /= 2;
             k++;
         }
@@ -519,6 +580,30 @@ int ComputeMultiScaleSettings(const std::string &dense_folder, std::vector<Probl
         }
 
         problems[i].num_downscale = k;
+    }
+
+    if (num_images > 0 && first_cols > 0 && first_rows > 0) {
+        std::ostringstream schedule;
+        const int num_scales = max_num_downscale + 1;
+        schedule << "[Pyramid] Input " << first_cols << "x" << first_rows
+                 << " -> " << num_scales << " distinct scale" << (num_scales == 1 ? "" : "s")
+                 << " (max_downscale=" << max_num_downscale << "): ";
+        for (int s = max_num_downscale; s >= 0; --s) {
+            const int cur_size = first_max_size / (1 << s);
+            int w = first_cols;
+            int h = first_rows;
+            if (first_cols > cur_size || first_rows > cur_size) {
+                const float factor = std::min(static_cast<float>(cur_size) / first_cols,
+                                              static_cast<float>(cur_size) / first_rows);
+                w = static_cast<int>(std::round(first_cols * factor));
+                h = static_cast<int>(std::round(first_rows * factor));
+            }
+            if (s < max_num_downscale) {
+                schedule << " -> ";
+            }
+            schedule << w << "x" << h;
+        }
+        std::cout << schedule.str() << std::endl;
     }
 
     return max_num_downscale;
@@ -623,6 +708,11 @@ void ProcessProblemsInParallel(const std::string &dense_folder,
         
         // batch_processor destructor will handle cleanup when going out of scope
     }
+
+    // All GPU workers and disk writers are joined; atomically promote generation-separated outputs
+    if (geom_consistency && multi_geometry) {
+        PromoteMultiGeomOutputs(dense_folder, problems);
+    }
 }
 
 
@@ -685,7 +775,7 @@ int main(int argc, char** argv)
         for (size_t i = 0; i < num_images; ++i) {
             if (problems[i].num_downscale >= 0) {
                 problems[i].cur_image_size = problems[i].max_image_size / 
-                                            pow(2, problems[i].num_downscale);
+                                            (1 << problems[i].num_downscale);
                 problems[i].num_downscale--;
             }
         }
