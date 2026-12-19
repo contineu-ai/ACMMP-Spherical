@@ -489,18 +489,21 @@ struct TangentPatch {
     int n;
 };
 
-// 1d-bis. Plane-independent reference tangent patch precomputed ONCE per pixel
-// for SPHERE cameras and reused across all propagated, current, and refinement hypotheses.
+// 1d-bis. Compact plane-independent reference tangent patch (104 B, eliminates register spills)
+// precomputed ONCE per pixel for SPHERE cameras and reused across all hypotheses.
 struct RefTangentPatch {
     static constexpr int MAX_SAMPLES = 25;
-    float3 dirs[MAX_SAMPLES];    // Unit rays in reference camera frame (index 0 = center ray)
-    float ref_vals[MAX_SAMPLES]; // Non-masked reference intensities (>= 0.0f)
-    float weights[MAX_SAMPLES];  // Bilateral spatial + range weights
-    float center_ref;            // Center pixel intensity (< 0.0f means masked)
-    int num_valid;               // Number of valid non-masked reference samples
-    uint32_t census_pos;         // Bit k set if ref_vals[k] > center_ref + 3.0f
-    uint32_t census_neg;         // Bit k set if ref_vals[k] < center_ref - 3.0f
-    bool valid;                  // num_valid >= 10 && center_ref >= 0.0f
+    float3 center_dir;       // 12 B: unit center ray in ref camera frame
+    float3 tu_step;          // 12 B: tangent-U basis scaled by angular step (radius_increment * dtheta)
+    float3 tv_step;          // 12 B: tangent-V basis scaled by angular step (radius_increment * dtheta)
+    float  center_ref;       //  4 B: center pixel reference intensity (< 0.0f means masked)
+    uint32_t valid_mask;     //  4 B: 25-bit mask for the 5x5 grid (slot k = (iy+2)*5 + (ix+2), ix,iy in [-2..2])
+    uint32_t census_pos;     //  4 B: 25-bit ternary Census > center_ref + 3
+    uint32_t census_neg;     //  4 B: 25-bit ternary Census < center_ref - 3
+    uint8_t  ref_u8[25];     // 25 B: quantized [0, 255] reference intensity
+    uint8_t  weight_u8[25];  // 25 B: quantized bilateral weight in [0, 255] (scale 1/255.0f)
+    uint8_t  num_valid;      //  1 B: popcount(valid_mask)
+    uint8_t  valid;          //  1 B: (num_valid >= 10 && center_ref >= 0.0f)
 };
 
 // 1e. Precomputed bilateral patch struct for pinhole NCC (source-independent data)

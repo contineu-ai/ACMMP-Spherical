@@ -1212,8 +1212,8 @@ private:
     }
 
 public:
-    // REDUCED cache size from 200 to 50
-    OptimizedDataLoader(const std::string& folder, bool geom = false, size_t cache_size = 50) 
+    // Default cache size 500 (overridden via ACMMP_FUSION_CACHE_SIZE in RunFusionCuda)
+    OptimizedDataLoader(const std::string& folder, bool geom = false, size_t cache_size = 500) 
         : dense_folder(folder), geom_consistency(geom), max_cache_size(cache_size), tracker(nullptr) {
         img_folder = folder + "/images";
         cam_folder = folder + "/cams";
@@ -2038,11 +2038,139 @@ std::vector<std::vector<size_t>> createSmartChunks(const std::vector<Problem>& p
 // SECTION 13: MAIN FUSION FUNCTION
 // ============================================================================
 
-struct VoxelAccum {
-    double sx = 0.0, sy = 0.0, sz = 0.0;
-    double nx = 0.0, ny = 0.0, nz = 0.0;
-    double r = 0.0, g = 0.0, b = 0.0;
-    uint32_t count = 0;
+static const uint64_t kVoxelEmptyKey = ~static_cast<uint64_t>(0);
+
+struct VoxelSlot {
+    uint64_t key;        // UINT64_MAX = empty
+    double sx, sy, sz;   // double for full spatial precision
+    float nx, ny, nz;    // float sufficient for unit normals
+    float r, g, b;       // float sufficient for 0..255 colors
+    uint32_t count;
+};
+
+class FlatVoxelHashTable {
+private:
+    std::vector<VoxelSlot> slots_;
+    size_t capacity_;
+    size_t mask_;
+    unsigned int log2_cap_;
+    unsigned int shift_;
+    size_t size_;
+
+    static inline size_t hashIndex(uint64_t key, unsigned int shift) {
+        uint64_t h = key ^ (key >> 32);
+        return static_cast<size_t>((h * 0x9E3779B97F4A7C15ULL) >> shift);
+    }
+
+    static inline VoxelSlot makeEmptySlot() {
+        VoxelSlot s;
+        s.key = kVoxelEmptyKey;
+        s.sx = 0.0; s.sy = 0.0; s.sz = 0.0;
+        s.nx = 0.0f; s.ny = 0.0f; s.nz = 0.0f;
+        s.r = 0.0f; s.g = 0.0f; s.b = 0.0f;
+        s.count = 0u;
+        return s;
+    }
+
+    void rehash(unsigned int new_log2_cap) {
+        const size_t new_cap = static_cast<size_t>(1ULL << new_log2_cap);
+        const size_t new_mask = new_cap - 1;
+        const unsigned int new_shift = 64u - new_log2_cap;
+        std::vector<VoxelSlot> new_slots(new_cap, makeEmptySlot());
+
+        for (size_t i = 0; i < capacity_; ++i) {
+            const VoxelSlot& s = slots_[i];
+            if (s.key == kVoxelEmptyKey) {
+                continue;
+            }
+            size_t idx = hashIndex(s.key, new_shift);
+            while (new_slots[idx].key != kVoxelEmptyKey) {
+                idx = (idx + 1) & new_mask;
+            }
+            new_slots[idx] = s;
+        }
+
+        slots_.swap(new_slots);
+        capacity_ = new_cap;
+        mask_ = new_mask;
+        log2_cap_ = new_log2_cap;
+        shift_ = new_shift;
+    }
+
+public:
+    FlatVoxelHashTable()
+        : capacity_(0), mask_(0), log2_cap_(0), shift_(64u), size_(0) {}
+
+    void init(unsigned int initial_log2_cap = 23u) {
+        log2_cap_ = initial_log2_cap;
+        capacity_ = static_cast<size_t>(1ULL << log2_cap_);
+        mask_ = capacity_ - 1;
+        shift_ = 64u - log2_cap_;
+        size_ = 0;
+        slots_.assign(capacity_, makeEmptySlot());
+    }
+
+    inline void accumulate(uint64_t key,
+                           double px, double py, double pz,
+                           bool valid_normal, float nx, float ny, float nz,
+                           bool valid_color, float r, float g, float b) {
+        if ((size_ + 1) * 20 >= capacity_ * 13) {
+            rehash(log2_cap_ + 1);
+        }
+        size_t idx = hashIndex(key, shift_);
+        for (;;) {
+            VoxelSlot& slot = slots_[idx];
+            if (slot.key == key) {
+                slot.sx += px;
+                slot.sy += py;
+                slot.sz += pz;
+                if (valid_normal) {
+                    slot.nx += nx;
+                    slot.ny += ny;
+                    slot.nz += nz;
+                }
+                if (valid_color) {
+                    slot.r += r;
+                    slot.g += g;
+                    slot.b += b;
+                }
+                slot.count += 1u;
+                return;
+            }
+            if (slot.key == kVoxelEmptyKey) {
+                slot.key = key;
+                slot.sx = px;
+                slot.sy = py;
+                slot.sz = pz;
+                if (valid_normal) {
+                    slot.nx = nx;
+                    slot.ny = ny;
+                    slot.nz = nz;
+                } else {
+                    slot.nx = 0.0f;
+                    slot.ny = 0.0f;
+                    slot.nz = 0.0f;
+                }
+                if (valid_color) {
+                    slot.r = r;
+                    slot.g = g;
+                    slot.b = b;
+                } else {
+                    slot.r = 0.0f;
+                    slot.g = 0.0f;
+                    slot.b = 0.0f;
+                }
+                slot.count = 1u;
+                ++size_;
+                return;
+            }
+            idx = (idx + 1) & mask_;
+        }
+    }
+
+    const std::vector<VoxelSlot>& slots() const { return slots_; }
+    size_t size() const { return size_; }
+    size_t capacity() const { return capacity_; }
 };
 
 void RunFusionCuda(const std::string &dense_folder,
@@ -2154,6 +2282,7 @@ void RunFusionCuda(const std::string &dense_folder,
     auto chunks = createSmartChunks(problems, max_images_per_chunk);
     
     size_t est_max_chunk_images = 0;
+    size_t max_pixels_per_img = 0;
     for (const auto& chunk : chunks) {
         est_max_problems = std::max(est_max_problems, chunk.size());
         size_t chunk_src_images = 0;
@@ -2165,7 +2294,10 @@ void RunFusionCuda(const std::string &dense_folder,
             
             const Problem& problem = problems[prob_idx];
             chunk_src_images += problem.src_image_ids.size();
-            chunk_pixels += static_cast<size_t>(problem.cur_image_size) * (problem.cur_image_size / 2);
+            const size_t img_pixels = static_cast<size_t>(problem.cur_image_size) *
+                                      static_cast<size_t>(problem.cur_image_size / 2);
+            max_pixels_per_img = std::max(max_pixels_per_img, img_pixels);
+            chunk_pixels += img_pixels;
             chunk_unique_images.insert(problem.ref_image_id);
             for (int src_id : problem.src_image_ids) {
                 chunk_unique_images.insert(src_id);
@@ -2183,7 +2315,19 @@ void RunFusionCuda(const std::string &dense_folder,
                       + std::to_string(est_max_problems) + " problems, " 
                       + std::to_string(est_max_pixels) + " pixels");
     
-    size_t cache_size = std::max<size_t>(50, std::max(max_images_per_chunk, est_max_chunk_images) + 10);
+    const size_t min_required_cache = std::max(max_images_per_chunk, est_max_chunk_images) + 10;
+    size_t default_cache = (max_pixels_per_img > 2000000ULL) ? 120 : 500;
+    size_t target_cache = std::min<size_t>(default_cache, problems.size() + 10);
+    if (const char* env_c = std::getenv("ACMMP_FUSION_CACHE_SIZE")) {
+        if (env_c[0] != '\0') {
+            char* endp = nullptr;
+            long val = std::strtol(env_c, &endp, 10);
+            if (endp != env_c && val > 0) {
+                target_cache = std::min<size_t>(static_cast<size_t>(val), problems.size() + 10);
+            }
+        }
+    }
+    size_t cache_size = std::max(target_cache, min_required_cache);
     OptimizedDataLoader loader(dense_folder, geom_consistency, cache_size);
     loader.setFailureTracker(&tracker);
     
@@ -2199,12 +2343,12 @@ void RunFusionCuda(const std::string &dense_folder,
     
     // Initialize streaming point writer (legacy raw mode) or direct voxel accumulator
     std::unique_ptr<StreamingPointWriter> point_writer;
-    std::unordered_map<uint64_t, VoxelAccum> voxel_map;
+    FlatVoxelHashTable voxel_table;
     size_t total_raw_points = 0;
     
     try {
         if (direct_voxel) {
-            voxel_map.reserve(6000000);
+            voxel_table.init(23u);
         } else {
             point_writer.reset(new StreamingPointWriter(dense_folder));
         }
@@ -2584,21 +2728,16 @@ void RunFusionCuda(const std::string &dense_folder,
                         (static_cast<uint64_t>(vx & 0x1FFFFFULL) << 42) |
                         (static_cast<uint64_t>(vy & 0x1FFFFFULL) << 21) |
                         static_cast<uint64_t>(vz & 0x1FFFFFULL);
-                    VoxelAccum& acc = voxel_map[key];
-                    acc.sx += static_cast<double>(p.coord.x);
-                    acc.sy += static_cast<double>(p.coord.y);
-                    acc.sz += static_cast<double>(p.coord.z);
-                    if (std::isfinite(p.normal.x) && std::isfinite(p.normal.y) && std::isfinite(p.normal.z)) {
-                        acc.nx += static_cast<double>(p.normal.x);
-                        acc.ny += static_cast<double>(p.normal.y);
-                        acc.nz += static_cast<double>(p.normal.z);
-                    }
-                    if (std::isfinite(p.color.x) && std::isfinite(p.color.y) && std::isfinite(p.color.z)) {
-                        acc.r += static_cast<double>(p.color.x);
-                        acc.g += static_cast<double>(p.color.y);
-                        acc.b += static_cast<double>(p.color.z);
-                    }
-                    acc.count += 1u;
+                    const bool valid_normal = std::isfinite(p.normal.x) && std::isfinite(p.normal.y) && std::isfinite(p.normal.z);
+                    const bool valid_color = std::isfinite(p.color.x) && std::isfinite(p.color.y) && std::isfinite(p.color.z);
+                    voxel_table.accumulate(
+                        key,
+                        static_cast<double>(p.coord.x),
+                        static_cast<double>(p.coord.y),
+                        static_cast<double>(p.coord.z),
+                        valid_normal, p.normal.x, p.normal.y, p.normal.z,
+                        valid_color, p.color.x, p.color.y, p.color.z
+                    );
                 }
             } else {
                 point_writer->writeCompactedPoints(h_points.data(), chunk_valid_count);
@@ -2628,9 +2767,10 @@ void RunFusionCuda(const std::string &dense_folder,
         if (direct_voxel) {
             auto write_start = std::chrono::high_resolution_clock::now();
             const uint32_t min_obs_u = static_cast<uint32_t>(voxel_min_obs);
+            const std::vector<VoxelSlot>& slots = voxel_table.slots();
             size_t n_vox = 0;
-            for (const auto& kv : voxel_map) {
-                if (kv.second.count >= min_obs_u) {
+            for (size_t i = 0; i < slots.size(); ++i) {
+                if (slots[i].key != kVoxelEmptyKey && slots[i].count >= min_obs_u) {
                     ++n_vox;
                 }
             }
@@ -2659,9 +2799,16 @@ void RunFusionCuda(const std::string &dense_folder,
             std::vector<char> out_buf;
             out_buf.reserve(kFlushRecords * kRecordBytes);
 
-            for (const auto& kv : voxel_map) {
-                const VoxelAccum& acc = kv.second;
-                if (acc.count < min_obs_u) {
+            auto clamp_u8 = [](double v) -> unsigned char {
+                long rv = std::lround(v);
+                if (rv < 0) return static_cast<unsigned char>(0);
+                if (rv > 255) return static_cast<unsigned char>(255);
+                return static_cast<unsigned char>(rv);
+            };
+
+            for (size_t i = 0; i < slots.size(); ++i) {
+                const VoxelSlot& acc = slots[i];
+                if (acc.key == kVoxelEmptyKey || acc.count < min_obs_u) {
                     continue;
                 }
 
@@ -2671,27 +2818,24 @@ void RunFusionCuda(const std::string &dense_folder,
                 vals[1] = static_cast<float>(acc.sy * inv_cnt);
                 vals[2] = static_cast<float>(acc.sz * inv_cnt);
 
-                const double nlen = std::sqrt(acc.nx * acc.nx + acc.ny * acc.ny + acc.nz * acc.nz);
+                const double nx_d = static_cast<double>(acc.nx);
+                const double ny_d = static_cast<double>(acc.ny);
+                const double nz_d = static_cast<double>(acc.nz);
+                const double nlen = std::sqrt(nx_d * nx_d + ny_d * ny_d + nz_d * nz_d);
                 if (nlen >= 1e-8) {
-                    vals[3] = static_cast<float>(acc.nx / nlen);
-                    vals[4] = static_cast<float>(acc.ny / nlen);
-                    vals[5] = static_cast<float>(acc.nz / nlen);
+                    vals[3] = static_cast<float>(nx_d / nlen);
+                    vals[4] = static_cast<float>(ny_d / nlen);
+                    vals[5] = static_cast<float>(nz_d / nlen);
                 } else {
                     vals[3] = 0.0f;
                     vals[4] = 0.0f;
                     vals[5] = 0.0f;
                 }
 
-                auto clamp_u8 = [](double v) -> unsigned char {
-                    long rv = std::lround(v);
-                    if (rv < 0) return static_cast<unsigned char>(0);
-                    if (rv > 255) return static_cast<unsigned char>(255);
-                    return static_cast<unsigned char>(rv);
-                };
                 unsigned char rgb[3];
-                rgb[0] = clamp_u8(acc.r * inv_cnt);
-                rgb[1] = clamp_u8(acc.g * inv_cnt);
-                rgb[2] = clamp_u8(acc.b * inv_cnt);
+                rgb[0] = clamp_u8(static_cast<double>(acc.r) * inv_cnt);
+                rgb[1] = clamp_u8(static_cast<double>(acc.g) * inv_cnt);
+                rgb[2] = clamp_u8(static_cast<double>(acc.b) * inv_cnt);
 
                 const size_t offset = out_buf.size();
                 out_buf.resize(offset + kRecordBytes);

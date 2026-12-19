@@ -13,8 +13,11 @@
 #include <sstream>
 #include <iomanip>
 #include <cmath>
+#include <cstdlib>
+#include <cstring>
 #include <set>
 #include <tuple>
+#include <utility>
 
 // Forward declarations for GPU kernels defined in ACMMP.cu
 __global__ void ExtractSupportPointsKernel(
@@ -41,6 +44,31 @@ __global__ void GridTriangulationKernel(
     const int2* support_points, const int num_support_points,
     const float* costs, int width, int height, int block_size,
     int2* triangle_vertices, int* num_triangles, int max_triangles);
+
+static __global__ void FillFloatBufferKernel(float* buf, float val, int n) {
+    const int idx = blockIdx.x * blockDim.x + threadIdx.x;
+    if (idx < n) {
+        buf[idx] = val;
+    }
+}
+
+static bool isSkipPass1WithBimEnabled() {
+    static const bool enabled = []() {
+        const char* env = std::getenv("ACMMP_SKIP_PASS1_WITH_BIM");
+        if (!env || env[0] == '\0') {
+            return true;
+        }
+        if (std::strcmp(env, "0") == 0 ||
+            std::strcmp(env, "false") == 0 ||
+            std::strcmp(env, "FALSE") == 0 ||
+            std::strcmp(env, "no") == 0 ||
+            std::strcmp(env, "NO") == 0) {
+            return false;
+        }
+        return true;
+    }();
+    return enabled;
+}
 
 // ── ImageCache implementation ──────────────────────────────────────────────
 ImageCache::ImageCache(size_t max_entries, const std::string& dense_folder, bool has_masks)
@@ -680,17 +708,10 @@ void BatchACMMP::processProblemOnStream(int problem_idx, ProblemGPUResources* re
             const int height = acmmp.GetReferenceImageHeight();
 
             if (planar_prior && !geom_consistency) {
-                // ═══ PASS 1: initial depth estimates (2 iters suffice for rough estimates) ═══
-                acmmp.SetMaxIterations(2);
-                acmmp.RunPatchMatch(resources, /*skip_host_download=*/true);
-                acmmp.SetMaxIterations(4);  // restore default
+                const bool skip_pass1_with_bim = isSkipPass1WithBimEnabled();
 
-                // GPU-only planar prior pipeline (no CPU sync point)
-                const int block_size = 5;
-                const int grid_w = (width + block_size - 1) / block_size;
-                const int grid_h = (height + block_size - 1) / block_size;
-                const int num_grid_pts = grid_w * grid_h;
                 // Check if external BIM planar prior file exists (float4[H*W]: nx, ny, nz, w in camera frame)
+                // Load & validate BEFORE Pass 1 so we can skip Pass 1 completely when external BIM priors exist.
                 std::stringstream bim_prior_path;
                 bim_prior_path << dense_folder << "/bim_priors/" << std::setw(8) << std::setfill('0') << problem.ref_image_id << ".bin";
                 std::ifstream bim_file(bim_prior_path.str(), std::ios::binary | std::ios::ate);
@@ -855,55 +876,96 @@ void BatchACMMP::processProblemOnStream(int problem_idx, ProblemGPUResources* re
                     }
                 }
 
-                if (!loaded_bim_prior) {
-                    const int max_tris = num_grid_pts * 2;
-
-                    // Step 1: Extract grid-ordered support points (GPU)
-                    {
-                        dim3 eg_block(16, 16);
-                        dim3 eg_grid((grid_w + eg_block.x - 1) / eg_block.x,
-                                     (grid_h + eg_block.y - 1) / eg_block.y);
-                        ExtractGridSupportPointsKernel<<<eg_grid, eg_block, 0, stream>>>(
-                            resources->plane_hypotheses_cuda, resources->costs_cuda,
-                            width, height, block_size,
-                            resources->support_points_cuda, grid_w, grid_h);
+                if (skip_pass1_with_bim && loaded_bim_prior) {
+                    // Single-pass BIM-guided PLANAR: skip Pass 1 completely.
+                    // - Coarse scale (!hierarchy): zero plane_hypotheses_cuda so RandomInitialization
+                    //   detects !has_valid_prev and initializes directly from prior_planes_cuda (or random for non-BIM pixels).
+                    // - Fine scale (hierarchy): plane_hypotheses_cuda already holds JBU upsampled depths from
+                    //   CudaSpaceInitialization and params.upsample is preserved across SetPlanarPriorParams().
+                    // - Always reset costs_cuda to 2.0f so reused stream buffers never leak stale <0.1f costs.
+                    if (!hierarchy && expected_bytes > 0) {
+                        CUDA_CHECK(cudaMemsetAsync(resources->plane_hypotheses_cuda, 0, expected_bytes, stream));
+                    }
+                    const int total_pixels = width * height;
+                    if (total_pixels > 0) {
+                        FillFloatBufferKernel<<<(total_pixels + 255) / 256, 256, 0, stream>>>(
+                            resources->costs_cuda, 2.0f, total_pixels);
+                        CUDA_CHECK(cudaPeekAtLastError());
                     }
 
-                    // Step 2: Grid triangulation (GPU) — no D→H→D round-trip
-                    CUDA_CHECK(cudaMemsetAsync(resources->num_support_points_cuda, 0, sizeof(int), stream));
+                    // Compact once-per-scale log confirming Pass 1 was skipped
                     {
-                        dim3 gt_block(16, 16);
-                        dim3 gt_grid((grid_w - 1 + gt_block.x - 1) / gt_block.x,
-                                     (grid_h - 1 + gt_block.y - 1) / gt_block.y);
-                        GridTriangulationKernel<<<gt_grid, gt_block, 0, stream>>>(
-                            resources->support_points_cuda, num_grid_pts,
-                            resources->costs_cuda, width, height, block_size,
-                            resources->triangle_vertices_cuda, resources->num_support_points_cuda, max_tris);
+                        static std::mutex skip_log_mutex;
+                        static std::set<std::pair<int, int>> skip_logged_scales;
+                        std::lock_guard<std::mutex> lk(skip_log_mutex);
+                        if (skip_logged_scales.insert(std::make_pair(width, height)).second) {
+                            std::cout << "[BIM Prior] Skipped Pass 1 (single-pass BIM-guided PLANAR at "
+                                      << width << "x" << height << ")" << std::endl;
+                        }
                     }
+                } else {
+                    // ═══ PASS 1: initial depth estimates (2 iters suffice for rough estimates) ═══
+                    acmmp.SetMaxIterations(2);
+                    acmmp.RunPatchMatch(resources, /*skip_host_download=*/true);
+                    acmmp.SetMaxIterations(4);  // restore default
 
-                    // Steps 3-5: Rasterize + compute priors without host sync
-                    CUDA_CHECK(cudaMemsetAsync(resources->plane_masks_cuda, 0,
-                                               sizeof(unsigned int) * width * height, stream));
-                    RasterizeTrianglesKernel<<<(max_tris + 255) / 256, 256, 0, stream>>>(
-                        resources->triangle_vertices_cuda, resources->num_support_points_cuda,
-                        max_tris, resources->plane_masks_cuda, width, height);
+                    if (!loaded_bim_prior) {
+                        // GPU-only planar prior pipeline (no CPU sync point)
+                        const int block_size = 5;
+                        const int grid_w = (width + block_size - 1) / block_size;
+                        const int grid_h = (height + block_size - 1) / block_size;
+                        const int num_grid_pts = grid_w * grid_h;
+                        const int max_tris = num_grid_pts * 2;
 
-                    // Compute prior planes from triangulated depths (GPU)
-                    float dmin = acmmp.GetMinDepth();
-                    float dmax = acmmp.GetMaxDepth();
-                    {
-                        dim3 pp_block(16, 16);
-                        dim3 pp_grid((width + pp_block.x - 1) / pp_block.x,
-                                     (height + pp_block.y - 1) / pp_block.y);
-                        ComputePriorPlanesKernel<<<pp_grid, pp_block, 0, stream>>>(
-                            resources->plane_hypotheses_cuda, resources->cameras_cuda,
-                            resources->triangle_vertices_cuda, resources->plane_masks_cuda,
-                            resources->prior_planes_cuda,
-                            dmin, dmax, width, height);
+                        // Step 1: Extract grid-ordered support points (GPU)
+                        {
+                            dim3 eg_block(16, 16);
+                            dim3 eg_grid((grid_w + eg_block.x - 1) / eg_block.x,
+                                         (grid_h + eg_block.y - 1) / eg_block.y);
+                            ExtractGridSupportPointsKernel<<<eg_grid, eg_block, 0, stream>>>(
+                                resources->plane_hypotheses_cuda, resources->costs_cuda,
+                                width, height, block_size,
+                                resources->support_points_cuda, grid_w, grid_h);
+                        }
+
+                        // Step 2: Grid triangulation (GPU) — no D→H→D round-trip
+                        CUDA_CHECK(cudaMemsetAsync(resources->num_support_points_cuda, 0, sizeof(int), stream));
+                        {
+                            dim3 gt_block(16, 16);
+                            dim3 gt_grid((grid_w - 1 + gt_block.x - 1) / gt_block.x,
+                                         (grid_h - 1 + gt_block.y - 1) / gt_block.y);
+                            GridTriangulationKernel<<<gt_grid, gt_block, 0, stream>>>(
+                                resources->support_points_cuda, num_grid_pts,
+                                resources->costs_cuda, width, height, block_size,
+                                resources->triangle_vertices_cuda, resources->num_support_points_cuda, max_tris);
+                        }
+
+                        // Steps 3-5: Rasterize + compute priors without host sync
+                        CUDA_CHECK(cudaMemsetAsync(resources->plane_masks_cuda, 0,
+                                                   sizeof(unsigned int) * width * height, stream));
+                        RasterizeTrianglesKernel<<<(max_tris + 255) / 256, 256, 0, stream>>>(
+                            resources->triangle_vertices_cuda, resources->num_support_points_cuda,
+                            max_tris, resources->plane_masks_cuda, width, height);
+
+                        // Compute prior planes from triangulated depths (GPU)
+                        float dmin = acmmp.GetMinDepth();
+                        float dmax = acmmp.GetMaxDepth();
+                        {
+                            dim3 pp_block(16, 16);
+                            dim3 pp_grid((width + pp_block.x - 1) / pp_block.x,
+                                         (height + pp_block.y - 1) / pp_block.y);
+                            ComputePriorPlanesKernel<<<pp_grid, pp_block, 0, stream>>>(
+                                resources->plane_hypotheses_cuda, resources->cameras_cuda,
+                                resources->triangle_vertices_cuda, resources->plane_masks_cuda,
+                                resources->prior_planes_cuda,
+                                dmin, dmax, width, height);
+                        }
                     }
                 }
 
                 // ═══ PASS 2: prior-assisted PatchMatch (3 iters with prior guidance) ═══
+                // Note: SetPlanarPriorParams() only sets params.planar_prior = true and preserves
+                // params.hierarchy / params.upsample configured by SetHierarchyParams() + CudaSpaceInitialization().
                 acmmp.SetPlanarPriorParams();
                 acmmp.SetMaxIterations(3);
                 acmmp.RunPatchMatch(resources, /*skip_host_download=*/false);

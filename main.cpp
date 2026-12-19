@@ -8,6 +8,7 @@
 #include "BatchACMMP.h"
 #include <cstring>  // For strcmp, strerror
 #include <cstdio>   // For std::rename
+#include <cstdlib>  // For std::getenv, std::strtol
 #include <cerrno>   // For errno
 #include <utility>  // For std::pair
 
@@ -764,6 +765,30 @@ int main(int argc, char** argv)
 
     int flag = 0;
     int geom_iterations = 2;
+    if (const char* env_passes = std::getenv("ACMMP_GEOM_PASSES")) {
+        if (env_passes[0] != '\0') {
+            char* endptr = nullptr;
+            const long parsed = std::strtol(env_passes, &endptr, 10);
+            if (endptr != env_passes && *endptr == '\0' && parsed >= 1) {
+                geom_iterations = static_cast<int>(parsed);
+            }
+        }
+    }
+    if (const char* env_single = std::getenv("ACMMP_SINGLE_GEOM")) {
+        if (std::strcmp(env_single, "1") == 0 ||
+            std::strcmp(env_single, "true") == 0 ||
+            std::strcmp(env_single, "TRUE") == 0 ||
+            std::strcmp(env_single, "yes") == 0 ||
+            std::strcmp(env_single, "YES") == 0) {
+            geom_iterations = 1;
+        }
+    }
+    if (geom_iterations == 1) {
+        std::cout << "[Pipeline] ACMMP_SINGLE_GEOM=1: running 1 geometric pass per scale" << std::endl;
+    } else if (geom_iterations != 2) {
+        std::cout << "[Pipeline] ACMMP_GEOM_PASSES=" << geom_iterations
+                  << ": running " << geom_iterations << " geometric passes per scale" << std::endl;
+    }
     bool geom_consistency = false;
     bool planar_prior = false;
     bool hierarchy = false;

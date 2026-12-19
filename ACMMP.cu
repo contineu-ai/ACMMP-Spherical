@@ -570,8 +570,8 @@ __device__ float ComputeNCC_Tangent(
 // MASK-ENFORCED STABLE ZNCC & 20% TERNARY CENSUS HYBRID
 // ============================================================================
 
-// Precompute plane-independent reference tangent patch ONCE per pixel for SPHERE cameras.
-// Index 0 always stores the center ray (i=0, j=0) so per-source evaluation gets src_center first.
+// Precompute compact plane-independent reference tangent patch ONCE per pixel for SPHERE cameras.
+// Uses a 5x5 grid with slot k = (iy+2)*5 + (ix+2), ix,iy in [-2..2]; center ray is slot k = 12.
 __device__ void PrecomputeRefTangentPatch(
     const cudaTextureObject_t ref_image, const Camera& ref_cam,
     const int2 p, const PatchMatchParams& params,
@@ -579,10 +579,11 @@ __device__ void PrecomputeRefTangentPatch(
 {
     const float center_pix = tex2D<float>(ref_image, p.x + 0.5f, p.y + 0.5f);
     patch.center_ref = center_pix;
-    patch.num_valid = 0;
+    patch.valid_mask = 0u;
     patch.census_pos = 0u;
     patch.census_neg = 0u;
-    patch.valid = false;
+    patch.num_valid = 0u;
+    patch.valid = 0u;
 
     // Reference mask enforcement: masked pixels are encoded as -4096.0f in images[i]
     if (center_pix < 0.0f || !isfinite(center_pix)) {
@@ -598,7 +599,16 @@ __device__ void PrecomputeRefTangentPatch(
     const float h_img = static_cast<float>(ref_cam.height);
     const float inv_w_img = __fdividef(1.0f, w_img);
     const float delta = 2.0f * CUDART_PI_F * inv_w_img;
-    const int radius = params.patch_size / 2;
+    const float step_pix = static_cast<float>(params.radius_increment);
+    const float step_pix_sq = step_pix * step_pix;
+    const float step_rad = step_pix * delta;
+    const float3 tu_step = make_float3(right.x * step_rad, right.y * step_rad, right.z * step_rad);
+    const float3 tv_step = make_float3(up.x * step_rad, up.y * step_rad, up.z * step_rad);
+
+    patch.center_dir = cd;
+    patch.tu_step = tu_step;
+    patch.tv_step = tv_step;
+
     const float inv_ss = 1.0f / (2.0f * params.sigma_spatial * params.sigma_spatial);
     const float inv_cs = 1.0f / (2.0f * params.sigma_color * params.sigma_color);
     const float inv_2pi = __fdividef(1.0f, 2.0f * CUDART_PI_F);
@@ -606,28 +616,31 @@ __device__ void PrecomputeRefTangentPatch(
     const float cx = ref_cam.params[1];
     const float cy = ref_cam.params[2];
 
-    // Index 0 = center ray (i=0, j=0)
-    patch.dirs[0] = cd;
-    patch.ref_vals[0] = center_pix;
-    patch.weights[0] = 1.0f;
-    int n_valid = 1;
+    // Center slot k = 12 (ix = 0, iy = 0)
+    patch.ref_u8[12] = static_cast<uint8_t>(__float2uint_rn(fminf(fmaxf(center_pix, 0.0f), 255.0f)));
+    patch.weight_u8[12] = 255u;
+    uint32_t v_mask = (1u << 12);
     uint32_t c_pos = 0u;
     uint32_t c_neg = 0u;
 
+    int k = 0;
     #pragma unroll 1
-    for (int i = -radius; i <= radius; i += params.radius_increment) {
-        const float fi_delta = static_cast<float>(i) * delta;
-        const float i_sq = static_cast<float>(i * i);
+    for (int iy = -2; iy <= 2; ++iy) {
+        const float fiy = static_cast<float>(iy);
+        const float3 row_base = make_float3(
+            fmaf(fiy, tv_step.x, cd.x),
+            fmaf(fiy, tv_step.y, cd.y),
+            fmaf(fiy, tv_step.z, cd.z));
+        const int iy_sq = iy * iy;
         #pragma unroll 1
-        for (int j = -radius; j <= radius; j += params.radius_increment) {
-            if (i == 0 && j == 0) continue;
-            if (n_valid >= RefTangentPatch::MAX_SAMPLES) break;
+        for (int ix = -2; ix <= 2; ++ix, ++k) {
+            if (k == 12) continue;
 
-            const float fj_delta = static_cast<float>(j) * delta;
+            const float fix = static_cast<float>(ix);
             float3 sd = make_float3(
-                fmaf(fi_delta, right.x, fmaf(fj_delta, up.x, cd.x)),
-                fmaf(fi_delta, right.y, fmaf(fj_delta, up.y, cd.y)),
-                fmaf(fi_delta, right.z, fmaf(fj_delta, up.z, cd.z)));
+                fmaf(fix, tu_step.x, row_base.x),
+                fmaf(fix, tu_step.y, row_base.y),
+                fmaf(fix, tu_step.z, row_base.z));
             const float inv_len = rsqrtf(fmaf(sd.x, sd.x, fmaf(sd.y, sd.y, sd.z * sd.z)));
             sd.x *= inv_len;
             sd.y *= inv_len;
@@ -645,31 +658,100 @@ __device__ void PrecomputeRefTangentPatch(
             const float ref_val = tex2D<float>(ref_image, u + 0.5f, v + 0.5f);
             if (ref_val < 0.0f || !isfinite(ref_val)) continue;
 
-            const float sp_sq = i_sq + static_cast<float>(j * j);
+            const float sp_sq = static_cast<float>(ix * ix + iy_sq) * step_pix_sq;
             const float c_dist = fabsf(ref_val - center_pix);
             const float w = expf(-sp_sq * inv_ss - c_dist * inv_cs);
 
-            patch.dirs[n_valid] = sd;
-            patch.ref_vals[n_valid] = ref_val;
-            patch.weights[n_valid] = w;
+            patch.ref_u8[k] = static_cast<uint8_t>(__float2uint_rn(fminf(fmaxf(ref_val, 0.0f), 255.0f)));
+            unsigned int w_q = __float2uint_rn(fminf(fmaxf(w, 0.0f), 1.0f) * 255.0f);
+            if (w > 0.0f && w_q == 0u) w_q = 1u;
+            patch.weight_u8[k] = static_cast<uint8_t>(w_q);
 
+            v_mask |= (1u << k);
             if (ref_val > center_pix + 3.0f) {
-                c_pos |= (1u << n_valid);
+                c_pos |= (1u << k);
             } else if (ref_val < center_pix - 3.0f) {
-                c_neg |= (1u << n_valid);
+                c_neg |= (1u << k);
             }
-            n_valid++;
         }
-        if (n_valid >= RefTangentPatch::MAX_SAMPLES) break;
     }
 
-    patch.num_valid = n_valid;
+    const int n_valid = __popc(v_mask);
+    patch.valid_mask = v_mask;
     patch.census_pos = c_pos;
     patch.census_neg = c_neg;
-    patch.valid = (n_valid >= 10);
+    patch.num_valid = static_cast<uint8_t>(n_valid);
+    patch.valid = (n_valid >= 10) ? 1u : 0u;
 }
 
-// Per-hypothesis, per-source NCC + 20% Ternary Census hybrid using precomputed RefTangentPatch.
+// Helper: intersect unit ray d_k in ref camera frame with plane, project to src_cam, sample src_image.
+template<bool SameRot>
+__device__ __forceinline__ bool SampleRefTangentRay(
+    const float3& d_k,
+    const float4& plane,
+    const float max_t,
+    const cudaTextureObject_t src_image,
+    const Camera& src_cam,
+    const float src_w,
+    const float src_h,
+    const float src_inv_w,
+    const float src_cx,
+    const float src_cy,
+    const float inv_2pi,
+    const float inv_pi,
+    const bool src_is_sphere,
+    const float pole_rows,
+    const float3& t_sr,
+    const float* __restrict__ R_sr,
+    float& out_src_val)
+{
+    const float denom = fmaf(plane.x, d_k.x, fmaf(plane.y, d_k.y, plane.z * d_k.z));
+    if (!(denom < -1e-4f)) return false;
+
+    const float t = __fdividef(-plane.w, denom);
+    if (!(t > 0.05f && t <= max_t)) return false;
+
+    const float3 X_r = make_float3(t * d_k.x, t * d_k.y, t * d_k.z);
+    float3 X_s;
+    if (SameRot) {
+        X_s = make_float3(X_r.x + t_sr.x, X_r.y + t_sr.y, X_r.z + t_sr.z);
+    } else {
+        X_s = make_float3(
+            fmaf(R_sr[0], X_r.x, fmaf(R_sr[1], X_r.y, fmaf(R_sr[2], X_r.z, t_sr.x))),
+            fmaf(R_sr[3], X_r.x, fmaf(R_sr[4], X_r.y, fmaf(R_sr[5], X_r.z, t_sr.y))),
+            fmaf(R_sr[6], X_r.x, fmaf(R_sr[7], X_r.y, fmaf(R_sr[8], X_r.z, t_sr.z))));
+    }
+
+    float u, v;
+    if (src_is_sphere) {
+        const float len2 = fmaf(X_s.x, X_s.x, fmaf(X_s.y, X_s.y, X_s.z * X_s.z));
+        if (len2 < 1e-12f) return false;
+        const float inv_len = rsqrtf(len2);
+        const float clamped_y = fmaxf(-1.0f, fminf(1.0f, X_s.y * inv_len));
+        const float lat = -asinf(clamped_y);
+        const float lon = atan2f(X_s.x, X_s.z);
+        u = fmaf(lon * inv_2pi, src_w, src_cx);
+        v = fmaf(-lat * inv_pi, src_h, src_cy);
+        u -= src_w * floorf(u * src_inv_w);
+        if (v < pole_rows || v >= src_h - pole_rows) return false;
+    } else {
+        if (X_s.z <= 1e-4f) return false;
+        const float inv_z = __fdividef(1.0f, X_s.z);
+        u = fmaf(src_cam.K[0] * X_s.x, inv_z, src_cam.K[2]);
+        v = fmaf(src_cam.K[4] * X_s.y, inv_z, src_cam.K[5]);
+        if (u < 0.0f || u >= src_w || v < 0.0f || v >= src_h) return false;
+    }
+
+    const float src_val = tex2D<float>(src_image, u + 0.5f, v + 0.5f);
+    // Source mask enforcement: masked pixels are encoded as -4096.0f
+    if (src_val < 0.0f || !isfinite(src_val)) return false;
+
+    out_src_val = src_val;
+    return true;
+}
+
+// Per-hypothesis, per-source NCC + 20% Ternary Census hybrid using compact RefTangentPatch.
+// Reconstructs tangent rays on the fly in registers (zero local-memory ray reads).
 // When SameRot == true (leveled cameras sharing identical R), uses translation-only X_s = X_r + t_sr.
 template<bool SameRot>
 __device__ __forceinline__ float ComputeNCC_RefTangent_Core(
@@ -708,89 +790,94 @@ __device__ __forceinline__ float ComputeNCC_RefTangent_Core(
     int census_cnt = 0;
     int census_mismatch = 0;
 
+    const float3 cd = patch.center_dir;
+    const float3 tu = patch.tu_step;
+    const float3 tv = patch.tv_step;
     const float center_ref = patch.center_ref;
     const uint32_t c_pos = patch.census_pos;
     const uint32_t c_neg = patch.census_neg;
-    const int num_valid = patch.num_valid;
 
+    // Pre-evaluate center slot k = 12 first so src_center and src_offset are immediately
+    // known for center-subtracted ZNCC and ternary Census across all 24 neighbors.
+    float center_src_val = 0.0f;
+    if (SampleRefTangentRay<SameRot>(
+            cd, plane, max_t, src_image, src_cam,
+            src_w, src_h, src_inv_w, src_cx, src_cy, inv_2pi, inv_pi,
+            src_is_sphere, pole_rows, t_sr, R_sr, center_src_val)) {
+        src_center = center_src_val;
+        has_src_center = true;
+        src_offset = center_src_val;
+        has_first_src = true;
+        // Center sample: dr = 0, ds = 0, weight = 255/255 = 1.0f
+        sum_w = 1.0f;
+        sum_w2 = 1.0f;
+        valid_cnt = 1;
+    }
+
+    const uint32_t loop_mask = patch.valid_mask & ~(1u << 12);
+    const float inv_255 = 1.0f / 255.0f;
+
+    int k = 0;
     #pragma unroll 1
-    for (int k = 0; k < num_valid; ++k) {
-        const float3 d_k = patch.dirs[k];
-        const float denom = fmaf(plane.x, d_k.x, fmaf(plane.y, d_k.y, plane.z * d_k.z));
-        if (!(denom < -1e-4f)) continue;
+    for (int iy = -2; iy <= 2; ++iy) {
+        const float fiy = static_cast<float>(iy);
+        const float3 row_base = make_float3(
+            fmaf(fiy, tv.x, cd.x),
+            fmaf(fiy, tv.y, cd.y),
+            fmaf(fiy, tv.z, cd.z));
+        #pragma unroll 1
+        for (int ix = -2; ix <= 2; ++ix, ++k) {
+            if (!((loop_mask >> k) & 1u)) continue;
 
-        const float t = __fdividef(-plane.w, denom);
-        if (!(t > 0.05f && t <= max_t)) continue;
+            const float fix = static_cast<float>(ix);
+            float3 d_k = make_float3(
+                fmaf(fix, tu.x, row_base.x),
+                fmaf(fix, tu.y, row_base.y),
+                fmaf(fix, tu.z, row_base.z));
+            const float inv_len = rsqrtf(fmaf(d_k.x, d_k.x, fmaf(d_k.y, d_k.y, d_k.z * d_k.z)));
+            d_k.x *= inv_len;
+            d_k.y *= inv_len;
+            d_k.z *= inv_len;
 
-        const float3 X_r = make_float3(t * d_k.x, t * d_k.y, t * d_k.z);
-        float3 X_s;
-        if (SameRot) {
-            X_s = make_float3(X_r.x + t_sr.x, X_r.y + t_sr.y, X_r.z + t_sr.z);
-        } else {
-            X_s = make_float3(
-                fmaf(R_sr[0], X_r.x, fmaf(R_sr[1], X_r.y, fmaf(R_sr[2], X_r.z, t_sr.x))),
-                fmaf(R_sr[3], X_r.x, fmaf(R_sr[4], X_r.y, fmaf(R_sr[5], X_r.z, t_sr.y))),
-                fmaf(R_sr[6], X_r.x, fmaf(R_sr[7], X_r.y, fmaf(R_sr[8], X_r.z, t_sr.z))));
-        }
-
-        float u, v;
-        if (src_is_sphere) {
-            const float len2 = fmaf(X_s.x, X_s.x, fmaf(X_s.y, X_s.y, X_s.z * X_s.z));
-            if (len2 < 1e-12f) continue;
-            const float inv_len = rsqrtf(len2);
-            const float clamped_y = fmaxf(-1.0f, fminf(1.0f, X_s.y * inv_len));
-            const float lat = -asinf(clamped_y);
-            const float lon = atan2f(X_s.x, X_s.z);
-            u = fmaf(lon * inv_2pi, src_w, src_cx);
-            v = fmaf(-lat * inv_pi, src_h, src_cy);
-            u -= src_w * floorf(u * src_inv_w);
-            if (v < pole_rows || v >= src_h - pole_rows) continue;
-        } else {
-            if (X_s.z <= 1e-4f) continue;
-            const float inv_z = __fdividef(1.0f, X_s.z);
-            u = fmaf(src_cam.K[0] * X_s.x, inv_z, src_cam.K[2]);
-            v = fmaf(src_cam.K[4] * X_s.y, inv_z, src_cam.K[5]);
-            if (u < 0.0f || u >= src_w || v < 0.0f || v >= src_h) continue;
-        }
-
-        const float src_val = tex2D<float>(src_image, u + 0.5f, v + 0.5f);
-        // Source mask enforcement: masked pixels are encoded as -4096.0f
-        if (src_val < 0.0f || !isfinite(src_val)) continue;
-
-        if (k == 0) {
-            src_center = src_val;
-            has_src_center = true;
-        }
-        if (!has_first_src) {
-            src_offset = src_val;
-            has_first_src = true;
-        }
-
-        // Center-subtracted weighted moments eliminate FP32 catastrophic cancellation
-        const float dr = patch.ref_vals[k] - center_ref;
-        const float ds = src_val - src_offset;
-        const float w = patch.weights[k];
-        const float w_dr = w * dr;
-        const float w_ds = w * ds;
-
-        sum_w += w;
-        sum_w2 = fmaf(w, w, sum_w2);
-        sum_r += w_dr;
-        sum_rr = fmaf(w_dr, dr, sum_rr);
-        sum_s += w_ds;
-        sum_ss = fmaf(w_ds, ds, sum_ss);
-        sum_rs = fmaf(w_dr, ds, sum_rs);
-        valid_cnt++;
-
-        if (k > 0 && has_src_center) {
-            const int r_sign = ((c_pos >> k) & 1u) ? 1
-                             : (((c_neg >> k) & 1u) ? -1 : 0);
-            const int s_sign = (src_val > src_center + 3.0f) ? 1
-                             : ((src_val < src_center - 3.0f) ? -1 : 0);
-            if (r_sign != s_sign) {
-                census_mismatch++;
+            float src_val = 0.0f;
+            if (!SampleRefTangentRay<SameRot>(
+                    d_k, plane, max_t, src_image, src_cam,
+                    src_w, src_h, src_inv_w, src_cx, src_cy, inv_2pi, inv_pi,
+                    src_is_sphere, pole_rows, t_sr, R_sr, src_val)) {
+                continue;
             }
-            census_cnt++;
+
+            if (!has_first_src) {
+                src_offset = src_val;
+                has_first_src = true;
+            }
+
+            // Center-subtracted weighted moments eliminate FP32 catastrophic cancellation
+            const float dr = static_cast<float>(patch.ref_u8[k]) - center_ref;
+            const float ds = src_val - src_offset;
+            const float w = static_cast<float>(patch.weight_u8[k]) * inv_255;
+            const float w_dr = w * dr;
+            const float w_ds = w * ds;
+
+            sum_w += w;
+            sum_w2 = fmaf(w, w, sum_w2);
+            sum_r += w_dr;
+            sum_rr = fmaf(w_dr, dr, sum_rr);
+            sum_s += w_ds;
+            sum_ss = fmaf(w_ds, ds, sum_ss);
+            sum_rs = fmaf(w_dr, ds, sum_rs);
+            valid_cnt++;
+
+            if (has_src_center) {
+                const int r_sign = ((c_pos >> k) & 1u) ? 1
+                                 : (((c_neg >> k) & 1u) ? -1 : 0);
+                const int s_sign = (src_val > src_center + 3.0f) ? 1
+                                 : ((src_val < src_center - 3.0f) ? -1 : 0);
+                if (r_sign != s_sign) {
+                    census_mismatch++;
+                }
+                census_cnt++;
+            }
         }
     }
 
@@ -1136,6 +1223,76 @@ __device__ float ComputeWeightedMultiViewPhotoGeomCost(
     return isfinite(avg_cost) ? avg_cost : 2.0f;
 }
 
+__device__ __forceinline__ float4 UpsamplePlaneFromScaled(
+    const cudaTextureObject_t ref_image, const Camera& ref_cam,
+    const float4 *scaled_plane_hypotheses, const int2 p,
+    const int width, const int height, const float depth,
+    const PatchMatchParams& params)
+{
+    const float scale = 1.0f * params.scaled_cols / width;
+    const float sigmad = 0.50f;
+    const float sigmar = 25.5f;
+    const int Imagescale = max(width / params.scaled_cols, height / params.scaled_rows);
+    const int WinWidth = Imagescale * Imagescale + 1;
+    const int num_neighbors = WinWidth / 2;
+
+    const float o_y = p.y * scale;
+    const float o_x = p.x * scale;
+    const float refPix = tex2D<float>(ref_image, p.x + 0.5f, p.y + 0.5f);
+    float normalizing_factor = 0.0f;
+    float4 n_total_val = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+
+    for (int j = -num_neighbors; j <= num_neighbors; ++j) {
+        int r_y = static_cast<int>(o_y + j);
+        r_y = (r_y > 0 ? (r_y < params.scaled_rows ? r_y : params.scaled_rows - 1) : 0);
+        const int r_ys = p.y + j;
+        for (int i = -num_neighbors; i <= num_neighbors; ++i) {
+            int r_x = static_cast<int>(o_x + i);
+            r_x = (r_x > 0 ? (r_x < params.scaled_cols ? r_x : params.scaled_cols - 1) : 0);
+            const int s_center = r_y * params.scaled_cols + r_x;
+            float4 srcNorm = scaled_plane_hypotheses[s_center];
+            const int r_xs = p.x + i;
+            const float neighborPix = tex2D<float>(ref_image, r_xs + 0.5f, r_ys + 0.5f);
+
+            const float sgauss = SpatialGauss(o_x, o_y, r_x, r_y, sigmad);
+            const float rgauss = RangeGauss(fabsf(refPix - neighborPix), sigmar);
+            const float totalgauss = sgauss * rgauss;
+            normalizing_factor += totalgauss;
+            ScaleVec3(&srcNorm, totalgauss);
+            n_total_val.x += srcNorm.x;
+            n_total_val.y += srcNorm.y;
+            n_total_val.z += srcNorm.z;
+        }
+    }
+
+    const float norm2 = fmaf(n_total_val.x, n_total_val.x, fmaf(n_total_val.y, n_total_val.y, n_total_val.z * n_total_val.z));
+    if (!(normalizing_factor > 1e-8f) || !(norm2 > 1e-8f)) {
+        return make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+    }
+    DivVec3(&n_total_val, normalizing_factor);
+    NormalizeVec3(&n_total_val);
+
+    float4 plane_hypothesis = TransformNormal2RefCam(ref_cam, n_total_val);
+    plane_hypothesis.w = GetDistance2Origin(ref_cam, p, depth, plane_hypothesis);
+    return plane_hypothesis;
+}
+
+__device__ __forceinline__ float4 GeneratePerturbedPriorPlane(
+    const Camera& ref_cam, const int2 p, const float4& prior_plane,
+    RNGState *rand_state, unsigned int pixel_key, const PatchMatchParams& params)
+{
+    const float perturbation = 0.02f;
+    const float depth_prior = ComputeDepthfromPlaneHypothesis(ref_cam, prior_plane, p);
+    const float depth_min_perturbed = fmaxf((1.0f - 3.0f * perturbation) * depth_prior, params.depth_min);
+    const float depth_max_perturbed = fminf((1.0f + 3.0f * perturbation) * depth_prior, params.depth_max);
+    const float depth_perturbed = (depth_max_perturbed > depth_min_perturbed)
+        ? (rng_uniform(rand_state, pixel_key) * (depth_max_perturbed - depth_min_perturbed) + depth_min_perturbed)
+        : fminf(fmaxf(depth_prior, params.depth_min), params.depth_max);
+    float4 plane_hypothesis_perturbed = GeneratePerturbedNormal(ref_cam, p, prior_plane, rand_state, pixel_key, 3 * perturbation * M_PI);
+    plane_hypothesis_perturbed.w = GetDistance2Origin(ref_cam, p, depth_perturbed, plane_hypothesis_perturbed);
+    return plane_hypothesis_perturbed;
+}
+
 template<bool UseMask>
 __global__ void RandomInitialization(cudaTextureObjects *texture_objects, const Camera * __restrict__ cameras, float4 *plane_hypotheses,  float4 *scaled_plane_hypotheses, float *costs,  float *pre_costs,  RNGState *rand_states, unsigned int *selected_views, float4 *prior_planes, unsigned int *plane_masks, const uint8_t *ref_mask, const PatchMatchParams params)
 {
@@ -1181,29 +1338,87 @@ __global__ void RandomInitialization(cudaTextureObjects *texture_objects, const 
     }
 
     if (params.planar_prior) {
-        // Prior-assisted init: must be checked BEFORE the default random init
-        if (plane_masks[center] > 0 && costs[center] >= 0.1f) {
-            float perturbation = 0.02f;
+        if (params.upsample) {
+            // Single-pass BIM init on upsampled scale (e.g. Scale 0 skipping Pass 1):
+            // 1) Bilateral normal upsampling from coarse scale + JBU depth in plane_hypotheses[center].w
+            const float jbu_depth = plane_hypotheses[center].w;
+            float4 upsampled_plane = UpsamplePlaneFromScaled(
+                texture_objects[0].images[0], cameras[0], scaled_plane_hypotheses,
+                p, width, height, jbu_depth, params);
+            const float up_n2 = fmaf(upsampled_plane.x, upsampled_plane.x,
+                                fmaf(upsampled_plane.y, upsampled_plane.y, upsampled_plane.z * upsampled_plane.z));
+            const bool has_valid_upsampled = (jbu_depth > params.depth_min && jbu_depth < params.depth_max)
+                                           && (up_n2 > 0.25f) && isfinite(upsampled_plane.w);
 
-            float4 plane_hypothesis = prior_planes[center];
-            float depth_prior = ComputeDepthfromPlaneHypothesis(cameras[0], plane_hypothesis, p);
-            const float depth_min_perturbed = fmaxf((1.0f - 3.0f * perturbation) * depth_prior, params.depth_min);
-            const float depth_max_perturbed = fminf((1.0f + 3.0f * perturbation) * depth_prior, params.depth_max);
-            float depth_perturbed = (depth_max_perturbed > depth_min_perturbed)
-                ? (rng_uniform(&rand_states[center], pixel_key) * (depth_max_perturbed - depth_min_perturbed) + depth_min_perturbed)
-                : fminf(fmaxf(depth_prior, params.depth_min), params.depth_max);
-            float4 plane_hypothesis_perturbed = GeneratePerturbedNormal(cameras[0], p, plane_hypothesis, &rand_states[center], pixel_key, 3 * perturbation * M_PI);
-            plane_hypothesis_perturbed.w = GetDistance2Origin(cameras[0], p, depth_perturbed, plane_hypothesis_perturbed);
-            plane_hypotheses[center] = plane_hypothesis_perturbed;
-            costs[center] = ComputeMultiViewInitialCostandSelectedViews(texture_objects[0].images, cameras, p, plane_hypotheses[center], &selected_views[center], params, ref_patch);
+            unsigned int upsampled_views = 0u;
+            float upsampled_cost = has_valid_upsampled
+                ? ComputeMultiViewInitialCostandSelectedViews(
+                      texture_objects[0].images, cameras, p, upsampled_plane,
+                      &upsampled_views, params, ref_patch)
+                : 2.0f;
+
+            float4 best_plane = upsampled_plane;
+            float best_cost = upsampled_cost;
+            unsigned int best_views = upsampled_views;
+
+            // 2) If BIM prior is available and upsampled hypothesis is weak or invalid,
+            //    also evaluate perturbed BIM prior and keep the lower-cost candidate.
+            if (plane_masks[center] > 0 && (!has_valid_upsampled || upsampled_cost >= 0.1f)) {
+                float4 prior_plane_perturbed = GeneratePerturbedPriorPlane(
+                    cameras[0], p, prior_planes[center], &rand_states[center], pixel_key, params);
+                unsigned int prior_views = 0u;
+                float prior_cost = ComputeMultiViewInitialCostandSelectedViews(
+                    texture_objects[0].images, cameras, p, prior_plane_perturbed,
+                    &prior_views, params, ref_patch);
+                if (!has_valid_upsampled || prior_cost < upsampled_cost) {
+                    best_plane = prior_plane_perturbed;
+                    best_cost = prior_cost;
+                    best_views = prior_views;
+                }
+            } else if (!has_valid_upsampled) {
+                best_plane = GenerateRandomPlaneHypothesis(
+                    cameras[0], p, &rand_states[center], pixel_key, params.depth_min, params.depth_max);
+                best_cost = ComputeMultiViewInitialCostandSelectedViews(
+                    texture_objects[0].images, cameras, p, best_plane,
+                    &best_views, params, ref_patch);
+            }
+
+            plane_hypotheses[center] = best_plane;
+            costs[center] = best_cost;
+            selected_views[center] = best_views;
+            pre_costs[center] = best_cost;
         }
         else {
-            float4 plane_hypothesis = plane_hypotheses[center];
-            plane_hypothesis = TransformNormal2RefCam(cameras[0], plane_hypothesis);
-            float depth = plane_hypothesis.w;
-            plane_hypothesis.w = GetDistance2Origin(cameras[0], p, depth, plane_hypothesis);
-            plane_hypotheses[center] = plane_hypothesis;
-            costs[center] = ComputeMultiViewInitialCostandSelectedViews(texture_objects[0].images, cameras, p, plane_hypotheses[center], &selected_views[center], params, ref_patch);
+            // Prior-assisted init (Scale 1 skipping Pass 1 with zeroed plane_hypotheses, OR normal Pass 2 after Pass 1)
+            const float4 prev_plane = plane_hypotheses[center];
+            const float prev_n2 = fmaf(prev_plane.x, prev_plane.x,
+                                  fmaf(prev_plane.y, prev_plane.y, prev_plane.z * prev_plane.z));
+            const bool has_valid_prev = (prev_plane.w > params.depth_min && prev_plane.w < params.depth_max && prev_n2 > 0.25f);
+
+            if (plane_masks[center] > 0 && (!has_valid_prev || costs[center] >= 0.1f)) {
+                plane_hypotheses[center] = GeneratePerturbedPriorPlane(
+                    cameras[0], p, prior_planes[center], &rand_states[center], pixel_key, params);
+                costs[center] = ComputeMultiViewInitialCostandSelectedViews(
+                    texture_objects[0].images, cameras, p, plane_hypotheses[center],
+                    &selected_views[center], params, ref_patch);
+            }
+            else if (has_valid_prev) {
+                float4 plane_hypothesis = TransformNormal2RefCam(cameras[0], prev_plane);
+                float depth = plane_hypothesis.w;
+                plane_hypothesis.w = GetDistance2Origin(cameras[0], p, depth, plane_hypothesis);
+                plane_hypotheses[center] = plane_hypothesis;
+                costs[center] = ComputeMultiViewInitialCostandSelectedViews(
+                    texture_objects[0].images, cameras, p, plane_hypotheses[center],
+                    &selected_views[center], params, ref_patch);
+            }
+            else {
+                // Pass 1 skipped on non-BIM pixel: fall back cleanly to random initialization
+                plane_hypotheses[center] = GenerateRandomPlaneHypothesis(
+                    cameras[0], p, &rand_states[center], pixel_key, params.depth_min, params.depth_max);
+                costs[center] = ComputeMultiViewInitialCostandSelectedViews(
+                    texture_objects[0].images, cameras, p, plane_hypotheses[center],
+                    &selected_views[center], params, ref_patch);
+            }
         }
     }
     else if (!params.geom_consistency && !params.hierarchy) {
@@ -1212,84 +1427,28 @@ __global__ void RandomInitialization(cudaTextureObjects *texture_objects, const 
         costs[center] = ComputeMultiViewInitialCostandSelectedViews(texture_objects[0].images, cameras, p, plane_hypotheses[center], &selected_views[center], params, ref_patch);
     }
     else {
-        if(params.upsample) {
-            const float scale = 1.0 * params.scaled_cols / width;
-            const float sigmad = 0.50;
-            const float sigmar = 25.5;
-            const int Imagescale = max(width / params.scaled_cols , height / params.scaled_rows);
-            const int WinWidth =Imagescale * Imagescale + 1;
-            int num_neighbors = WinWidth / 2;
-
-            const float o_y = p.y * scale;
-            const float o_x = p.x * scale;
-            const float refPix = tex2D<float>(texture_objects[0].images[0], p.x + 0.5f, p.y + 0.5f);
-            int r_y = 0;
-            int r_ys = 0;
-            int r_x = 0;
-            int r_xs = 0;
-            float sgauss = 0.0, rgauss = 0.0, totalgauss = 0.0;
-            float c_total_val = 0.0, normalizing_factor = 0.0;
-            float  srcPix = 0, neighborPix = 0;
-            float4 srcNorm;
-            float4 n_total_val;
-            n_total_val.x = 0; n_total_val.y = 0; n_total_val.z = 0; n_total_val.w = 0;
-     \
-            for (int j = -num_neighbors; j <= num_neighbors; ++j) {
-                // source
-                r_y = o_y + j;
-                r_y = (r_y > 0 ? (r_y < params.scaled_rows ? r_y : params.scaled_rows - 1) : 0) ;
-                // reference
-                r_ys = p.y + j;
-                for (int i = -num_neighbors; i <= num_neighbors; ++i) {
-                    // source
-                    r_x = o_x + i;
-                    r_x = (r_x > 0 ? (r_x < params.scaled_cols? r_x : params.scaled_cols - 1) : 0);
-                    const int s_center = r_y*params.scaled_cols+r_x;
-                    if (s_center >=  params.scaled_rows * params.scaled_cols) {
-                        printf("Illegal: %d, %d, %f, %f (%d, %d)\n", r_x, r_y, o_x, o_y, params.scaled_cols,  params.scaled_rows);
-                    }
-                    srcPix = scaled_plane_hypotheses[s_center].w;
-                    srcNorm = scaled_plane_hypotheses[s_center];
-                    // refIm
-                    r_xs = p.x + i;
-                    neighborPix = tex2D<float>(texture_objects[0].images[0], r_xs + 0.5f, r_ys + 0.5f);
-
-                    sgauss = SpatialGauss(o_x, o_y, r_x, r_y, sigmad);
-                    rgauss = RangeGauss(fabs(refPix - neighborPix), sigmar);
-                    totalgauss = sgauss * rgauss;
-                    normalizing_factor += totalgauss;
-                    c_total_val += srcPix * totalgauss;
-                    ScaleVec3(&srcNorm, totalgauss);
-                    n_total_val.x  = n_total_val.x + srcNorm.x;
-                    n_total_val.y  = n_total_val.y + srcNorm.y;
-                    n_total_val.z  = n_total_val.z + srcNorm.z;
-                }
+        if (params.upsample) {
+            const float depth = plane_hypotheses[center].w;
+            plane_hypotheses[center] = UpsamplePlaneFromScaled(
+                texture_objects[0].images[0], cameras[0], scaled_plane_hypotheses,
+                p, width, height, depth, params);
+            costs[center] = ComputeMultiViewInitialCostandSelectedViews(texture_objects[0].images, cameras, p, plane_hypotheses[center], &selected_views[center], params, ref_patch);
+            pre_costs[center] = costs[center];
+        }
+        else {
+            float4 plane_hypothesis;
+            if (params.hierarchy) {
+                plane_hypothesis = scaled_plane_hypotheses[center];
             }
-            DivVec3(&n_total_val, normalizing_factor);
-            NormalizeVec3(&n_total_val);
-
-            float4 plane_hypothesis = n_total_val;
+            else {
+                plane_hypothesis = plane_hypotheses[center];
+            }
             plane_hypothesis = TransformNormal2RefCam(cameras[0], plane_hypothesis);
-            float depth = plane_hypotheses[center].w;
+            float depth = plane_hypothesis.w;
             plane_hypothesis.w = GetDistance2Origin(cameras[0], p, depth, plane_hypothesis);
             plane_hypotheses[center] = plane_hypothesis;
             costs[center] = ComputeMultiViewInitialCostandSelectedViews(texture_objects[0].images, cameras, p, plane_hypotheses[center], &selected_views[center], params, ref_patch);
-            pre_costs[center] = costs[center];
-         }
-         else {
-             float4 plane_hypothesis;
-             if (params.hierarchy) {
-                 plane_hypothesis = scaled_plane_hypotheses[center];
-             }
-             else {
-                 plane_hypothesis = plane_hypotheses[center];
-             }
-             plane_hypothesis = TransformNormal2RefCam(cameras[0], plane_hypothesis);
-             float depth = plane_hypothesis.w;
-             plane_hypothesis.w = GetDistance2Origin(cameras[0], p, depth, plane_hypothesis);
-             plane_hypotheses[center] = plane_hypothesis;
-             costs[center] = ComputeMultiViewInitialCostandSelectedViews(texture_objects[0].images, cameras, p, plane_hypotheses[center], &selected_views[center], params, ref_patch);
-         }
+        }
     }
 }
 
